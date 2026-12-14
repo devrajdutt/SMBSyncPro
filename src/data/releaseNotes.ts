@@ -22,6 +22,35 @@ export interface ReleaseNoteEntry {
 
 export const RELEASE_NOTES: ReleaseNoteEntry[] = [
   {
+    id: 'v2.5.18',
+    version: '2.5.18',
+    buildNumber: 223,
+    headline: 'Material Design 3 Layout Preview & Instant Classic Rollback',
+    summary:
+      'Added a full Material Design 3 visual & navigation pass (Dark, Light, and Android 12+ Material You dynamic wallpaper colors) while keeping all functional controls and an instant one-tap Classic Console rollback.',
+    highlights: [
+      'Responsive M3 Top App Bar, collapsible Left Navigation Rail (tablets/desktop), and Mobile Bottom Navigation Bar + Modal Sheet',
+      'M3 tonal surface containers, pill CTAs, M3 switches, and Material 3 Light & Dark themes',
+      'Android 12+ Material You wallpaper accent support plus instant Classic UI rollback in Settings or the top menu',
+    ],
+    relatedTab: 'settings',
+    relatedTabLabel: 'Open Appearance Settings',
+    changes: [
+      {
+        category: 'Added',
+        title: 'Material Design 3 Shell & Adaptive Navigation',
+        detail:
+          'Introduced thumb-reachable Bottom Navigation + Floating Action Button on phones and a collapsible Navigation Rail on larger screens, keeping Tailscale, Vault, Scheduler, and Drive status accessible.',
+      },
+      {
+        category: 'Added',
+        title: 'Dark / Light M3 Themes & Android 12+ Dynamic Colors',
+        detail:
+          'Reads Android system wallpaper accents on Android 12+ devices and lets you switch anytime between Material 3 Dark, Material 3 Light, and the original Classic Console.',
+      },
+    ],
+  },
+  {
     id: 'v2.5.17',
     version: '2.5.17',
     buildNumber: 222,

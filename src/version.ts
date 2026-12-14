@@ -1,5 +1,5 @@
-export const APP_VERSION = '2.5.17';
-export const APP_VERSION_CODE = 222;
+export const APP_VERSION = '2.5.18';
+export const APP_VERSION_CODE = 223;
 export const APK_FILENAME = 'SMB_SyncPro_v2.4.apk';
 export const DEFAULT_AI_STUDIO_URL = 'https://smb-syncpro-phone-to-netwrok-sync.ai.studio';
 export const DONATE_URL = 'https://monzo.me/devrajdutt?h=JTQIJ5';

@@ -584,6 +584,7 @@ import android.provider.Telephony;
 import android.util.Base64;
 import android.util.Log;
 import android.view.KeyEvent;
+import android.view.View;
 import android.view.Window;
 import android.webkit.ConsoleMessage;
 import android.webkit.JavascriptInterface;
@@ -3445,6 +3446,68 @@ public class MainActivity extends Activity {
                     return false;
                 }
             }
+        }
+
+        @JavascriptInterface
+        public String getMaterialYouPalette() {
+            JSONObject obj = new JSONObject();
+            try {
+                if (Build.VERSION.SDK_INT < 31) {
+                    obj.put("supported", false);
+                    return obj.toString();
+                }
+                obj.put("supported", true);
+                putAndroidColorHex(obj, "primaryDark", "system_accent1_200");
+                putAndroidColorHex(obj, "onPrimaryDark", "system_accent1_800");
+                putAndroidColorHex(obj, "primaryContainerDark", "system_accent1_700");
+                putAndroidColorHex(obj, "onPrimaryContainerDark", "system_accent1_100");
+                putAndroidColorHex(obj, "secondaryContainerDark", "system_accent2_700");
+                putAndroidColorHex(obj, "primaryLight", "system_accent1_600");
+                putAndroidColorHex(obj, "onPrimaryLight", "system_accent1_0");
+                putAndroidColorHex(obj, "primaryContainerLight", "system_accent1_100");
+                putAndroidColorHex(obj, "onPrimaryContainerLight", "system_accent1_900");
+                putAndroidColorHex(obj, "secondaryContainerLight", "system_accent2_100");
+            } catch (Exception e) {
+                try { obj.put("supported", false); } catch (Exception ignored) {}
+            }
+            return obj.toString();
+        }
+
+        private void putAndroidColorHex(JSONObject target, String key, String resName) {
+            try {
+                int id = getResources().getIdentifier(resName, "color", "android");
+                if (id != 0) {
+                    int color = getResources().getColor(id);
+                    target.put(key, String.format("#%06X", (0xFFFFFF & color)));
+                }
+            } catch (Exception ignored) {}
+        }
+
+        @JavascriptInterface
+        public void setSystemBarTheme(final boolean isLight, final String hexColor) {
+            runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        if (Build.VERSION.SDK_INT >= 21) {
+                            Window win = getWindow();
+                            int parsed = Color.parseColor(hexColor != null ? hexColor : "#111318");
+                            win.setStatusBarColor(parsed);
+                            win.setNavigationBarColor(parsed);
+                            if (Build.VERSION.SDK_INT >= 23) {
+                                View decor = win.getDecorView();
+                                int flags = decor.getSystemUiVisibility();
+                                if (isLight) {
+                                    flags |= View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
+                                } else {
+                                    flags &= ~View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
+                                }
+                                decor.setSystemUiVisibility(flags);
+                            }
+                        }
+                    } catch (Exception ignored) {}
+                }
+            });
         }
 
         private String sanitizeLocalRelativePath(String rawPath) {

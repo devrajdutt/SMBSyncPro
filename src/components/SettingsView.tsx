@@ -31,6 +31,7 @@ import { SyncMode, ConflictPolicy, ChecksumAlgorithm, PhoneBackupOptions } from 
 import { ConfigBackupPanel } from './ConfigBackupPanel';
 import { VaultSecurityPanel } from './VaultSecurityPanel';
 import { AppUpdatesPanel } from './AppUpdatesPanel';
+import { AppearancePanel } from './AppearancePanel';
 import { buildUserGuideMarkdown } from '../data/userGuide';
 import { buildReleaseNotesMarkdown } from '../data/releaseNotes';
 import { APP_VERSION, DONATE_URL } from '../version';
@@ -231,6 +232,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           Configure synchronization behavior, conflict resolution rules, network resilience, and checksum validation.
         </p>
       </div>
+
+      {/* Material Design 3 Preview & Classic Rollback */}
+      <AppearancePanel />
 
       {/* Interactive User Guide & Release Notes */}
       <section className="p-6 rounded-2xl bg-slate-800/90 border border-slate-700 shadow-sm space-y-4">
