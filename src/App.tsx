@@ -13,6 +13,7 @@ import { ApkDownloadModal } from './components/ApkDownloadModal';
 import { UserGuideModal } from './components/UserGuideModal';
 import { ReleaseNotesModal } from './components/ReleaseNotesModal';
 import { BugReportModal } from './components/BugReportModal';
+import { RestoreModal } from './components/RestoreModal';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { APP_VERSION, DONATE_URL } from './version';
 
@@ -24,6 +25,7 @@ export default function App() {
   const [isGuideOpen, setIsGuideOpen] = useState<boolean>(false);
   const [isReleaseNotesOpen, setIsReleaseNotesOpen] = useState<boolean>(false);
   const [isBugReportOpen, setIsBugReportOpen] = useState<boolean>(false);
+  const [isRestoreModalOpen, setIsRestoreModalOpen] = useState<boolean>(false);
   const [showGuideShortcut, setShowGuideShortcut] = useState<boolean>(() => {
     try {
       const saved = localStorage.getItem(SHOW_GUIDE_STORAGE_KEY);
@@ -56,16 +58,24 @@ export default function App() {
         />
 
         <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-6">
-          {currentTab === 'dashboard' && <DashboardView onNavigateTab={setCurrentTab} />}
+          {currentTab === 'dashboard' && (
+            <DashboardView
+              onNavigateTab={setCurrentTab}
+              onOpenRestore={() => setIsRestoreModalOpen(true)}
+            />
+          )}
           {currentTab === 'media' && <MediaVaultView onNavigateTab={setCurrentTab} />}
           {currentTab === 'jobs' && <SyncJobsView />}
-          {currentTab === 'files' && <FilesExplorerView />}
+          {currentTab === 'files' && (
+            <FilesExplorerView onOpenRestore={() => setIsRestoreModalOpen(true)} />
+          )}
           {currentTab === 'drives' && <SMBDrivesView />}
           {currentTab === 'settings' && (
             <SettingsView
               onOpenGuide={() => setIsGuideOpen(true)}
               onOpenReleaseNotes={() => setIsReleaseNotesOpen(true)}
               onOpenBugReport={() => setIsBugReportOpen(true)}
+              onOpenRestore={() => setIsRestoreModalOpen(true)}
               showGuideShortcut={showGuideShortcut}
               onToggleGuideShortcut={handleToggleGuideShortcut}
             />
@@ -101,6 +111,14 @@ export default function App() {
           <BugReportModal
             isOpen={isBugReportOpen}
             onClose={() => setIsBugReportOpen(false)}
+          />
+        </ErrorBoundary>
+
+        {/* Restore from SMB Wizard Modal */}
+        <ErrorBoundary fallbackTitle="Restore from SMB">
+          <RestoreModal
+            isOpen={isRestoreModalOpen}
+            onClose={() => setIsRestoreModalOpen(false)}
           />
         </ErrorBoundary>
 

@@ -1,12 +1,12 @@
 {
   "appName": "SMB SyncPro",
-  "version": "2.5.16",
-  "versionCode": 221,
+  "version": "2.5.17",
+  "versionCode": 222,
   "apkFileName": "SMB_SyncPro_v2.4.apk",
   "apkUrl": "/SMB_SyncPro_v2.4.apk",
-  "apkSize": 8145453,
-  "sha256": "4cb11ce1ceec1ebad8000cf4951578a668d2f8b50ca29f92221f948ffbf9a2dd",
+  "apkSize": 8174125,
+  "sha256": "b973ee01e77cdfabb3ac6be904c7202cda4c53ca16dc37a507d7278d8152bcdf",
   "signingCertSha256": "46ba5868a5236ab842af030b43494ba9852f094fc4541dc8530fde90870ba903",
-  "builtAt": "2026-12-12T19:19:22Z",
-  "releaseNotes": "Added searchable in-app Release Notes & Changelog viewer matching the User Guide, with version history navigation and Markdown (.md) export."
+  "builtAt": "2026-12-14T15:37:59Z",
+  "releaseNotes": "Added streaming Restore from SMB wizard and real Android Contacts, SMS, Call Logs, System Settings & Installed Apps snapshot backup/restore."
 }

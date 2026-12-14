@@ -212,6 +212,16 @@ export interface SyncSettings {
   includeDownloadMediaInPhotos?: boolean;
   includeDownloadsInFullSync?: boolean;
   logSkippedFiles?: boolean;
+  phoneBackupOptions?: PhoneBackupOptions;
+}
+
+export interface PhoneBackupOptions {
+  includeContacts: boolean;
+  includeSms: boolean;
+  includeCallLogs: boolean;
+  includeSystemSettings: boolean;
+  includeAppInventory: boolean;
+  includeUserApks: boolean;
 }
 
 export interface ScanDiagnostics {
@@ -344,4 +354,83 @@ export interface SyncedPhoneCleanupCriteria {
   dateFrom?: string;
   dateTo?: string;
   extensions?: string;
+}
+
+export interface PhoneBackupPermissionStatus {
+  isNative: boolean;
+  sdkInt?: number;
+  contactsGranted: boolean;
+  contactsReadGranted: boolean;
+  contactsWriteGranted: boolean;
+  callLogGranted: boolean;
+  callLogReadGranted: boolean;
+  callLogWriteGranted: boolean;
+  smsReadGranted: boolean;
+  writeSettingsGranted: boolean;
+  allFilesAccessGranted: boolean;
+  isDefaultSmsApp: boolean;
+}
+
+export interface PhoneSnapshotCounts {
+  contacts: number;
+  smsMessages: number;
+  callLogs: number;
+  systemSettingsKeys: number;
+  installedApps: number;
+}
+
+export interface PhoneSystemSnapshotSummary {
+  schema: string;
+  exportedAt: number;
+  deviceModel: string;
+  androidVersion: string;
+  sdkInt: number;
+  privateAppDataNote?: string;
+  counts: PhoneSnapshotCounts;
+  installedApps: Array<{
+    appName: string;
+    packageName: string;
+    versionName?: string;
+    apkSize?: number;
+  }>;
+  systemPreferences: Record<string, string>;
+}
+
+export interface PhoneSystemSnapshotRestoreResult {
+  success: boolean;
+  contactsRestored: number;
+  contactsSkipped: number;
+  callLogsRestored: number;
+  callLogsSkipped: number;
+  settingsApplied: number;
+  smsSavedCount: number;
+  smsSavedPath?: string;
+  warnings: string[];
+  error?: string;
+}
+
+export type RestoreTargetMode = 'original_paths' | 'restored_folder';
+export type RestoreConflictPolicy = 'skip' | 'overwrite' | 'rename';
+
+export interface RestoreSessionProgress {
+  status: 'idle' | 'scanning' | 'running' | 'completed' | 'failed' | 'cancelled';
+  totalFiles: number;
+  processedFiles: number;
+  restoredFiles: number;
+  skippedFiles: number;
+  failedFiles: number;
+  totalBytes: number;
+  restoredBytes: number;
+  currentFile?: string;
+  errorSummary?: string;
+}
+
+export interface RestoreOutcomeSummary {
+  status: 'completed' | 'failed' | 'cancelled';
+  restoredCount: number;
+  skippedCount: number;
+  failedCount: number;
+  restoredBytes: number;
+  needsAllFilesAccess?: boolean;
+  errors: string[];
 }

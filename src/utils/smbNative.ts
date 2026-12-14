@@ -1544,3 +1544,283 @@ export async function postNativeSyncNotification(payload: {
   };
 }
 
+export function getPhoneBackupPermissionStatusNative(): import('../types/sync').PhoneBackupPermissionStatus {
+  const bridge = getBridge();
+  if (bridge && bridge.isNativeAndroid?.() && typeof bridge.getPhoneBackupPermissionStatus === 'function') {
+    try {
+      const raw = JSON.parse(bridge.getPhoneBackupPermissionStatus() || '{}');
+      return {
+        isNative: Boolean(raw.isNative),
+        sdkInt: typeof raw.sdkInt === 'number' ? raw.sdkInt : undefined,
+        contactsGranted: Boolean(raw.contactsGranted),
+        contactsReadGranted: Boolean(raw.contactsReadGranted),
+        contactsWriteGranted: Boolean(raw.contactsWriteGranted),
+        callLogGranted: Boolean(raw.callLogGranted),
+        callLogReadGranted: Boolean(raw.callLogReadGranted),
+        callLogWriteGranted: Boolean(raw.callLogWriteGranted),
+        smsReadGranted: Boolean(raw.smsReadGranted),
+        writeSettingsGranted: Boolean(raw.writeSettingsGranted),
+        allFilesAccessGranted: Boolean(raw.allFilesAccessGranted),
+        isDefaultSmsApp: Boolean(raw.isDefaultSmsApp),
+      };
+    } catch {
+      // Fallback below
+    }
+  }
+  return {
+    isNative: false,
+    contactsGranted: false,
+    contactsReadGranted: false,
+    contactsWriteGranted: false,
+    callLogGranted: false,
+    callLogReadGranted: false,
+    callLogWriteGranted: false,
+    smsReadGranted: false,
+    writeSettingsGranted: false,
+    allFilesAccessGranted: false,
+    isDefaultSmsApp: false,
+  };
+}
+
+export function requestPhoneBackupPermissionsNative(): boolean {
+  const bridge = getBridge();
+  if (bridge && typeof bridge.requestPhoneBackupPermissions === 'function') {
+    try {
+      bridge.requestPhoneBackupPermissions();
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+export function openWriteSystemSettingsNative(): boolean {
+  const bridge = getBridge();
+  if (bridge && typeof bridge.openWriteSystemSettings === 'function') {
+    try {
+      return Boolean(bridge.openWriteSystemSettings());
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+export async function exportPhoneSystemSnapshotNative(
+  drive: SMBDriveConfig,
+  resolvedPassword: string | null,
+  remoteDirPath: string,
+  options: Partial<import('../types/sync').PhoneBackupOptions>
+): Promise<{
+  success: boolean;
+  snapshotPath?: string;
+  snapshotSha256?: string;
+  snapshotBytes?: number;
+  vcfPath?: string;
+  vcfSha256?: string;
+  vcfBytes?: number;
+  apksExported?: number;
+  counts?: import('../types/sync').PhoneSnapshotCounts;
+  error?: string;
+}> {
+  const bridge = getBridge();
+  if (!bridge || (typeof bridge.exportPhoneSystemSnapshotToSmb !== 'function' && !hasAsyncAndroidBridge())) {
+    return {
+      success: false,
+      error: 'Phone snapshot export requires the installed Android APK.',
+    };
+  }
+  try {
+    const drivePayload = serializeDrivePayload(drive, resolvedPassword);
+    const optsPayload = JSON.stringify(options || {});
+    const shareRelDir = buildShareRelativePath(drive.folderPath, remoteDirPath);
+    const raw = await invokeAndroidAsync(
+      'exportPhoneSystemSnapshotToSmb',
+      [drivePayload, shareRelDir, optsPayload],
+      () => bridge.exportPhoneSystemSnapshotToSmb(drivePayload, shareRelDir, optsPayload),
+      240000
+    );
+    const parsed = JSON.parse(raw || '{}');
+    return {
+      success: Boolean(parsed.success),
+      snapshotPath: parsed.snapshotPath,
+      snapshotSha256: parsed.snapshotSha256,
+      snapshotBytes: typeof parsed.snapshotBytes === 'number' ? parsed.snapshotBytes : undefined,
+      vcfPath: parsed.vcfPath,
+      vcfSha256: parsed.vcfSha256,
+      vcfBytes: typeof parsed.vcfBytes === 'number' ? parsed.vcfBytes : undefined,
+      apksExported: typeof parsed.apksExported === 'number' ? parsed.apksExported : 0,
+      counts: parsed.counts,
+      error: parsed.error,
+    };
+  } catch (err) {
+    return {
+      success: false,
+      error: err instanceof Error ? err.message : 'Failed exporting Android system snapshot.',
+    };
+  }
+}
+
+export async function readRemoteTextFileNative(
+  drive: SMBDriveConfig,
+  resolvedPassword: string | null,
+  shareRelPath: string,
+  maxBytes = 50 * 1024 * 1024
+): Promise<{ success: boolean; text?: string; checksum?: string; size?: number; error?: string }> {
+  const bridge = getBridge();
+  if (!bridge || (typeof bridge.smbReadRemoteTextFile !== 'function' && !hasAsyncAndroidBridge())) {
+    return {
+      success: false,
+      error: 'Reading SMB files requires the installed Android APK.',
+    };
+  }
+  try {
+    const drivePayload = serializeDrivePayload(drive, resolvedPassword);
+    const cleanShareRel = shareRelPath.replace(/^\/+/, '');
+    const raw = await invokeAndroidAsync(
+      'smbReadRemoteTextFile',
+      [drivePayload, cleanShareRel, maxBytes],
+      () => bridge.smbReadRemoteTextFile(drivePayload, cleanShareRel, maxBytes),
+      120000
+    );
+    const parsed = JSON.parse(raw || '{}');
+    return {
+      success: Boolean(parsed.success),
+      text: parsed.text,
+      checksum: parsed.checksum,
+      size: typeof parsed.size === 'number' ? parsed.size : undefined,
+      error: parsed.error,
+    };
+  } catch (err) {
+    return {
+      success: false,
+      error: err instanceof Error ? err.message : 'Failed reading remote SMB file.',
+    };
+  }
+}
+
+export async function restoreSmbFileToPhoneNative(
+  drive: SMBDriveConfig,
+  resolvedPassword: string | null,
+  shareRelPath: string,
+  targetLocalRelPath: string,
+  conflictPolicy: import('../types/sync').RestoreConflictPolicy = 'skip',
+  expectedSha256 = ''
+): Promise<{
+  success: boolean;
+  action?: 'restored' | 'skipped';
+  localPath?: string;
+  size?: number;
+  checksum?: string;
+  verified?: boolean;
+  needsAllFilesAccess?: boolean;
+  error?: string;
+}> {
+  const bridge = getBridge();
+  if (!bridge || (typeof bridge.smbRestoreFileToPhone !== 'function' && !hasAsyncAndroidBridge())) {
+    return {
+      success: false,
+      error: 'Streaming SMB restore requires the installed Android APK.',
+    };
+  }
+  try {
+    const drivePayload = serializeDrivePayload(drive, resolvedPassword);
+    const cleanShareRel = shareRelPath.replace(/^\/+/, '');
+    const cleanLocalRel = targetLocalRelPath.replace(/^\/+/, '');
+    const raw = await invokeAndroidAsync(
+      'smbRestoreFileToPhone',
+      [drivePayload, cleanShareRel, cleanLocalRel, conflictPolicy, expectedSha256],
+      () =>
+        bridge.smbRestoreFileToPhone(
+          drivePayload,
+          cleanShareRel,
+          cleanLocalRel,
+          conflictPolicy,
+          expectedSha256
+        ),
+      600000
+    );
+    const parsed = JSON.parse(raw || '{}');
+    return {
+      success: Boolean(parsed.success),
+      action: parsed.action,
+      localPath: parsed.localPath,
+      size: typeof parsed.size === 'number' ? parsed.size : undefined,
+      checksum: parsed.checksum,
+      verified: Boolean(parsed.verified),
+      needsAllFilesAccess: Boolean(parsed.needsAllFilesAccess),
+      error: parsed.error,
+    };
+  } catch (err) {
+    return {
+      success: false,
+      error: err instanceof Error ? err.message : 'Failed restoring file from SMB share.',
+    };
+  }
+}
+
+export async function restorePhoneSystemSnapshotNative(
+  drive: SMBDriveConfig,
+  resolvedPassword: string | null,
+  snapshotShareRelPath: string,
+  options: {
+    restoreContacts: boolean;
+    restoreCallLogs: boolean;
+    restoreSystemSettings: boolean;
+    exportSmsArchive: boolean;
+  }
+): Promise<import('../types/sync').PhoneSystemSnapshotRestoreResult> {
+  const bridge = getBridge();
+  if (!bridge || (typeof bridge.restorePhoneSystemSnapshotFromSmb !== 'function' && !hasAsyncAndroidBridge())) {
+    return {
+      success: false,
+      contactsRestored: 0,
+      contactsSkipped: 0,
+      callLogsRestored: 0,
+      callLogsSkipped: 0,
+      settingsApplied: 0,
+      smsSavedCount: 0,
+      warnings: [],
+      error: 'Restoring Android phone snapshots requires the installed Android APK.',
+    };
+  }
+  try {
+    const drivePayload = serializeDrivePayload(drive, resolvedPassword);
+    const cleanShareRel = snapshotShareRelPath.replace(/^\/+/, '');
+    const optsJson = JSON.stringify(options);
+    const raw = await invokeAndroidAsync(
+      'restorePhoneSystemSnapshotFromSmb',
+      [drivePayload, cleanShareRel, optsJson],
+      () => bridge.restorePhoneSystemSnapshotFromSmb(drivePayload, cleanShareRel, optsJson),
+      240000
+    );
+    const parsed = JSON.parse(raw || '{}');
+    return {
+      success: Boolean(parsed.success),
+      contactsRestored: Number(parsed.contactsRestored) || 0,
+      contactsSkipped: Number(parsed.contactsSkipped) || 0,
+      callLogsRestored: Number(parsed.callLogsRestored) || 0,
+      callLogsSkipped: Number(parsed.callLogsSkipped) || 0,
+      settingsApplied: Number(parsed.settingsApplied) || 0,
+      smsSavedCount: Number(parsed.smsSavedCount) || 0,
+      smsSavedPath: parsed.smsSavedPath || '',
+      warnings: Array.isArray(parsed.warnings) ? parsed.warnings : [],
+      error: parsed.error,
+    };
+  } catch (err) {
+    return {
+      success: false,
+      contactsRestored: 0,
+      contactsSkipped: 0,
+      callLogsRestored: 0,
+      callLogsSkipped: 0,
+      settingsApplied: 0,
+      smsSavedCount: 0,
+      warnings: [],
+      error: err instanceof Error ? err.message : 'Failed restoring phone snapshot.',
+    };
+  }
+}
+
+

@@ -20,6 +20,7 @@ import {
   Lock,
   CalendarClock,
   Trash2,
+  DownloadCloud,
 } from 'lucide-react';
 import { useSync } from '../context/SyncContext';
 import { formatBytes, formatSpeed } from '../utils/syncEngine';
@@ -30,9 +31,10 @@ import { RemoveSyncedFilesModal } from './RemoveSyncedFilesModal';
 
 interface DashboardViewProps {
   onNavigateTab: (tab: 'dashboard' | 'media' | 'jobs' | 'files' | 'drives' | 'settings' | 'logs') => void;
+  onOpenRestore?: () => void;
 }
 
-export const DashboardView: React.FC<DashboardViewProps> = ({ onNavigateTab }) => {
+export const DashboardView: React.FC<DashboardViewProps> = ({ onNavigateTab, onOpenRestore }) => {
   const {
     activeDrive,
     localFiles,
@@ -486,18 +488,30 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ onNavigateTab }) =
 
       {/* SEPARATE CATEGORY LAUNCHERS (User requested separate options for Photos, Documents, Full Backup, and Selective) */}
       <div>
-        <div className="flex items-center justify-between mb-3">
+        <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
           <h3 className="text-base font-bold text-white flex items-center space-x-2">
             <span>Specialized Backup & Sync Profiles</span>
           </h3>
-          <button
-            onClick={() => onNavigateTab('jobs')}
-            className="text-xs text-indigo-400 hover:text-indigo-300 font-semibold flex items-center space-x-1 transition"
-          >
-            <CalendarClock className="w-3.5 h-3.5" />
-            <span>Manage Scheduled Jobs ({jobs.length})</span>
-            <ArrowRight className="w-3.5 h-3.5" />
-          </button>
+          <div className="flex flex-wrap items-center gap-3">
+            {onOpenRestore && (
+              <button
+                type="button"
+                onClick={onOpenRestore}
+                className="min-h-[36px] inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-lg bg-cyan-600/20 hover:bg-cyan-600/30 text-cyan-300 border border-cyan-500/35 text-xs font-semibold transition"
+              >
+                <DownloadCloud className="w-3.5 h-3.5" />
+                <span>Restore from SMB</span>
+              </button>
+            )}
+            <button
+              onClick={() => onNavigateTab('jobs')}
+              className="text-xs text-indigo-400 hover:text-indigo-300 font-semibold flex items-center space-x-1 transition"
+            >
+              <CalendarClock className="w-3.5 h-3.5" />
+              <span>Manage Scheduled Jobs ({jobs.length})</span>
+              <ArrowRight className="w-3.5 h-3.5" />
+            </button>
+          </div>
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
@@ -575,25 +589,38 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ onNavigateTab }) =
               </div>
               <h4 className="font-semibold text-white text-sm mb-1">Full Phone Backup</h4>
               <p className="text-xs text-slate-400 leading-relaxed mb-3">
-                Creates an immutable versioned snapshot folder on SMB with app data, contacts, & SMS archives.
+                Creates a versioned SMB snapshot of files, contacts, SMS, call logs, system settings, and installed apps list (non-root Android isolates other apps&apos; private data).
               </p>
               <div className="text-[11px] text-slate-300 font-medium mb-4 space-y-0.5">
                 <div className="text-cyan-300 font-semibold">
                   {indexReport.profileEstimates.fullSync.totalFiles} scoped items &bull; {formatBytes(indexReport.profileEstimates.fullSync.totalBytes)}
                 </div>
                 <div className="text-[10px] text-slate-400">
-                  {photosCount} media, {docsCount} docs{backupCount + otherCount > 0 ? `, ${backupCount + otherCount} other` : ''}
+                  {photosCount} media, {docsCount} docs{backupCount + otherCount > 0 ? `, ${backupCount + otherCount} other` : ''} + Phone Snapshot JSON
                 </div>
               </div>
             </div>
-            <button
-              onClick={() => startSync('full_backup', 'all')}
-              disabled={isSyncing}
-              className="w-full py-2 px-3 rounded-lg bg-slate-700/80 hover:bg-emerald-600 text-white text-xs font-semibold flex items-center justify-center space-x-1.5 transition disabled:opacity-50"
-            >
-              <span>Create Backup Snapshot</span>
-              <ArrowRight className="w-3.5 h-3.5" />
-            </button>
+            <div className="flex items-center space-x-2">
+              <button
+                onClick={() => startSync('full_backup', 'all')}
+                disabled={isSyncing}
+                className="flex-1 py-2 px-3 rounded-lg bg-slate-700/80 hover:bg-emerald-600 text-white text-xs font-semibold flex items-center justify-center space-x-1.5 transition disabled:opacity-50"
+              >
+                <span>Back Up</span>
+                <ArrowRight className="w-3.5 h-3.5" />
+              </button>
+              {onOpenRestore && (
+                <button
+                  type="button"
+                  onClick={onOpenRestore}
+                  disabled={isSyncing}
+                  className="py-2 px-2.5 rounded-lg bg-cyan-600/20 hover:bg-cyan-600/35 text-cyan-200 border border-cyan-500/35 text-xs font-semibold transition disabled:opacity-50"
+                  title="Restore files or phone snapshot from SMB"
+                >
+                  Restore
+                </button>
+              )}
+            </div>
           </div>
 
           {/* Selective File Sync Card */}

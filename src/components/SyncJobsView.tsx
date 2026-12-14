@@ -610,7 +610,7 @@ export const SyncJobsView: React.FC = () => {
                   >
                     <option value="photos">Photos & Videos (Media Roll)</option>
                     <option value="documents">Documents, PDFs & Sheets</option>
-                    <option value="backup">Full Phone Snapshot (Apps, SMS, Contacts)</option>
+                    <option value="backup">Full Phone Snapshot (Files, Contacts, SMS, Calls, Settings)</option>
                     <option value="all">All Storage Combined</option>
                     <option value="custom">Selective File Set</option>
                   </select>

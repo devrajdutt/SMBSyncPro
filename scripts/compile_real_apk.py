@@ -233,6 +233,12 @@ def build_apk():
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.READ_CONTACTS" />
+    <uses-permission android:name="android.permission.WRITE_CONTACTS" />
+    <uses-permission android:name="android.permission.READ_CALL_LOG" />
+    <uses-permission android:name="android.permission.WRITE_CALL_LOG" />
+    <uses-permission android:name="android.permission.READ_SMS" />
+    <uses-permission android:name="android.permission.WRITE_SETTINGS" />
 
     <application
         android:label="@string/app_name"
@@ -545,11 +551,14 @@ import android.app.Activity;
 import android.app.Notification;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
+import android.content.ContentProviderOperation;
 import android.content.ContentUris;
+import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.SharedPreferences;
+import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.content.pm.Signature;
@@ -567,8 +576,11 @@ import android.os.Bundle;
 import android.os.Environment;
 import android.os.PowerManager;
 import android.os.StatFs;
+import android.provider.CallLog;
+import android.provider.ContactsContract;
 import android.provider.MediaStore;
 import android.provider.Settings;
+import android.provider.Telephony;
 import android.util.Base64;
 import android.util.Log;
 import android.view.KeyEvent;
@@ -645,6 +657,7 @@ public class MainActivity extends Activity {
     private static final int CREATE_BACKUP_REQUEST_CODE = 2002;
     private static final int STORAGE_PERMISSION_REQUEST_CODE = 2004;
     private static final int NOTIFICATION_PERMISSION_REQUEST_CODE = 2005;
+    private static final int PHONE_BACKUP_PERMISSION_REQUEST_CODE = 2006;
     private static final String PERSIST_PREFS = "smb_sync_persistent_store";
     private static final String PERSIST_PREF_KEY = "config_json";
     private static final String PERSIST_PREF_SAVED_AT_KEY = "saved_at";
@@ -1581,6 +1594,16 @@ public class MainActivity extends Activity {
                                 raw = self.savePersistentConfig(args.optString(0, ""));
                             } else if ("getPersistentStorageInfo".equals(method)) {
                                 raw = self.getPersistentStorageInfo();
+                            } else if ("getPhoneBackupPermissionStatus".equals(method)) {
+                                raw = self.getPhoneBackupPermissionStatus();
+                            } else if ("exportPhoneSystemSnapshotToSmb".equals(method)) {
+                                raw = self.exportPhoneSystemSnapshotToSmb(args.optString(0, "{}"), args.optString(1, ""), args.optString(2, "{}"));
+                            } else if ("smbRestoreFileToPhone".equals(method)) {
+                                raw = self.smbRestoreFileToPhone(args.optString(0, "{}"), args.optString(1, ""), args.optString(2, ""), args.optString(3, "skip"), args.optString(4, ""));
+                            } else if ("smbReadRemoteTextFile".equals(method)) {
+                                raw = self.smbReadRemoteTextFile(args.optString(0, "{}"), args.optString(1, ""), args.optLong(2, 50L * 1024L * 1024L));
+                            } else if ("restorePhoneSystemSnapshotFromSmb".equals(method)) {
+                                raw = self.restorePhoneSystemSnapshotFromSmb(args.optString(0, "{}"), args.optString(1, ""), args.optString(2, "{}"));
                             } else {
                                 envelope.put("ok", false);
                                 envelope.put("error", "Unknown async bridge method: " + method);
@@ -3327,6 +3350,1266 @@ public class MainActivity extends Activity {
             if (Build.VERSION.SDK_INT >= 23 && (!hasExternalStoragePermission() || !hasMediaReadPermission())) {
                 requestRuntimeMediaAndStoragePermissions();
             }
+        }
+
+        private boolean hasPerm(String perm) {
+            if (Build.VERSION.SDK_INT < 23) return true;
+            return checkSelfPermission(perm) == PackageManager.PERMISSION_GRANTED;
+        }
+
+        private boolean canWriteSystemSettings() {
+            if (Build.VERSION.SDK_INT < 23) return true;
+            try {
+                return Settings.System.canWrite(MainActivity.this);
+            } catch (Exception e) {
+                return false;
+            }
+        }
+
+        @JavascriptInterface
+        public String getPhoneBackupPermissionStatus() {
+            JSONObject obj = new JSONObject();
+            try {
+                boolean contactsRead = hasPerm(Manifest.permission.READ_CONTACTS);
+                boolean contactsWrite = hasPerm(Manifest.permission.WRITE_CONTACTS);
+                boolean callLogRead = hasPerm(Manifest.permission.READ_CALL_LOG);
+                boolean callLogWrite = hasPerm(Manifest.permission.WRITE_CALL_LOG);
+                boolean smsRead = hasPerm(Manifest.permission.READ_SMS);
+                boolean writeSettings = canWriteSystemSettings();
+                boolean allFiles = isAllFilesAccessGranted();
+                String defaultSmsPkg = "";
+                try {
+                    if (Build.VERSION.SDK_INT >= 19) {
+                        String pkg = Telephony.Sms.getDefaultSmsPackage(MainActivity.this);
+                        if (pkg != null) defaultSmsPkg = pkg;
+                    }
+                } catch (Exception ignored) {}
+
+                obj.put("isNative", true);
+                obj.put("sdkInt", Build.VERSION.SDK_INT);
+                obj.put("contactsGranted", contactsRead && contactsWrite);
+                obj.put("contactsReadGranted", contactsRead);
+                obj.put("contactsWriteGranted", contactsWrite);
+                obj.put("callLogGranted", callLogRead && callLogWrite);
+                obj.put("callLogReadGranted", callLogRead);
+                obj.put("callLogWriteGranted", callLogWrite);
+                obj.put("smsReadGranted", smsRead);
+                obj.put("writeSettingsGranted", writeSettings);
+                obj.put("allFilesAccessGranted", allFiles);
+                obj.put("isDefaultSmsApp", getPackageName().equals(defaultSmsPkg));
+            } catch (Exception ignored) {}
+            return obj.toString();
+        }
+
+        @JavascriptInterface
+        public void requestPhoneBackupPermissions() {
+            if (Build.VERSION.SDK_INT < 23) return;
+            final String[] perms = new String[]{
+                Manifest.permission.READ_CONTACTS,
+                Manifest.permission.WRITE_CONTACTS,
+                Manifest.permission.READ_CALL_LOG,
+                Manifest.permission.WRITE_CALL_LOG,
+                Manifest.permission.READ_SMS
+            };
+            runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        requestPermissions(perms, PHONE_BACKUP_PERMISSION_REQUEST_CODE);
+                    } catch (Exception e) {
+                        Log.w(TAG, "requestPhoneBackupPermissions error: " + e.getMessage());
+                    }
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public boolean openWriteSystemSettings() {
+            try {
+                Intent intent;
+                if (Build.VERSION.SDK_INT >= 23) {
+                    intent = new Intent("android.settings.action.MANAGE_WRITE_SETTINGS", Uri.parse("package:" + getPackageName()));
+                } else {
+                    intent = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + getPackageName()));
+                }
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                startActivity(intent);
+                return true;
+            } catch (Exception e) {
+                try {
+                    Intent fallback = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + getPackageName()));
+                    fallback.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    startActivity(fallback);
+                    return true;
+                } catch (Exception ignored) {
+                    return false;
+                }
+            }
+        }
+
+        private String sanitizeLocalRelativePath(String rawPath) {
+            if (rawPath == null) return "";
+            String cleaned = rawPath.replace('\\', '/').trim();
+            while (cleaned.startsWith("/")) {
+                cleaned = cleaned.substring(1);
+            }
+            if (cleaned.isEmpty()) return "";
+            String[] parts = cleaned.split("/");
+            StringBuilder out = new StringBuilder();
+            for (String p : parts) {
+                if (p == null || p.isEmpty() || ".".equals(p)) continue;
+                if ("..".equals(p) || p.indexOf('\0') >= 0) {
+                    return "";
+                }
+                if (out.length() > 0) out.append('/');
+                out.append(p);
+            }
+            return out.toString();
+        }
+
+        private String guessMimeFromFilename(String name) {
+            if (name == null) return "application/octet-stream";
+            int dot = name.lastIndexOf('.');
+            if (dot > 0 && dot < name.length() - 1) {
+                String ext = name.substring(dot + 1).toLowerCase();
+                String mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext);
+                if (mime != null && !mime.isEmpty()) return mime;
+            }
+            return "application/octet-stream";
+        }
+
+        private String buildRenamedFileName(String originalName, String suffix) {
+            int dot = originalName.lastIndexOf('.');
+            if (dot > 0 && dot < originalName.length() - 1) {
+                return originalName.substring(0, dot) + suffix + originalName.substring(dot);
+            }
+            return originalName + suffix;
+        }
+
+        private String computeLocalFileSha256(File f) {
+            try {
+                MessageDigest md = MessageDigest.getInstance("SHA-256");
+                try (InputStream in = new BufferedInputStream(new FileInputStream(f))) {
+                    byte[] buf = new byte[64 * 1024];
+                    int read;
+                    while ((read = in.read(buf)) != -1) {
+                        md.update(buf, 0, read);
+                    }
+                }
+                return bytesToHex(md.digest());
+            } catch (Exception e) {
+                return "";
+            }
+        }
+
+        private JSONArray collectContactsSnapshot(StringBuilder vcfBuilder) {
+            JSONArray arr = new JSONArray();
+            if (!hasPerm(Manifest.permission.READ_CONTACTS)) return arr;
+
+            Map<Long, JSONObject> byId = new HashMap<Long, JSONObject>();
+            List<Long> order = new ArrayList<Long>();
+            Cursor cursor = null;
+            try {
+                cursor = getContentResolver().query(
+                        ContactsContract.Data.CONTENT_URI,
+                        new String[]{
+                            ContactsContract.Data.CONTACT_ID,
+                            ContactsContract.Contacts.DISPLAY_NAME,
+                            ContactsContract.Data.MIMETYPE,
+                            ContactsContract.Data.DATA1,
+                            ContactsContract.Data.DATA2,
+                            ContactsContract.Data.DATA3,
+                            ContactsContract.Data.DATA4
+                        },
+                        null,
+                        null,
+                        ContactsContract.Contacts.DISPLAY_NAME + " ASC"
+                );
+                if (cursor != null) {
+                    int cidIdx = cursor.getColumnIndex(ContactsContract.Data.CONTACT_ID);
+                    int dispIdx = cursor.getColumnIndex(ContactsContract.Contacts.DISPLAY_NAME);
+                    int mimeIdx = cursor.getColumnIndex(ContactsContract.Data.MIMETYPE);
+                    int d1Idx = cursor.getColumnIndex(ContactsContract.Data.DATA1);
+                    int d2Idx = cursor.getColumnIndex(ContactsContract.Data.DATA2);
+                    int d3Idx = cursor.getColumnIndex(ContactsContract.Data.DATA3);
+                    int d4Idx = cursor.getColumnIndex(ContactsContract.Data.DATA4);
+
+                    while (cursor.moveToNext()) {
+                        long cid = cidIdx >= 0 ? cursor.getLong(cidIdx) : -1L;
+                        if (cid < 0) continue;
+                        JSONObject item = byId.get(cid);
+                        if (item == null) {
+                            item = new JSONObject();
+                            String disp = (dispIdx >= 0 && cursor.getString(dispIdx) != null) ? cursor.getString(dispIdx) : "";
+                            item.put("id", cid);
+                            item.put("displayName", disp);
+                            item.put("phones", new JSONArray());
+                            item.put("emails", new JSONArray());
+                            byId.put(cid, item);
+                            order.add(cid);
+                        }
+                        String mime = mimeIdx >= 0 ? cursor.getString(mimeIdx) : "";
+                        String d1 = d1Idx >= 0 ? cursor.getString(d1Idx) : null;
+                        String d2 = d2Idx >= 0 ? cursor.getString(d2Idx) : null;
+                        String d3 = d3Idx >= 0 ? cursor.getString(d3Idx) : null;
+                        String d4 = d4Idx >= 0 ? cursor.getString(d4Idx) : null;
+
+                        if (ContactsContract.CommonDataKinds.StructuredName.CONTENT_ITEM_TYPE.equals(mime)) {
+                            if (d2 != null) item.put("givenName", d2);
+                            if (d3 != null) item.put("familyName", d3);
+                            if (d1 != null && item.optString("displayName", "").isEmpty()) {
+                                item.put("displayName", d1);
+                            }
+                        } else if (ContactsContract.CommonDataKinds.Phone.CONTENT_ITEM_TYPE.equals(mime)) {
+                            if (d1 != null && !d1.trim().isEmpty()) {
+                                JSONObject ph = new JSONObject();
+                                ph.put("number", d1.trim());
+                                int phType = ContactsContract.CommonDataKinds.Phone.TYPE_MOBILE;
+                                try { if (d2 != null) phType = Integer.parseInt(d2); } catch (Exception ignored) {}
+                                ph.put("type", phType);
+                                if (d3 != null) ph.put("label", d3);
+                                item.getJSONArray("phones").put(ph);
+                            }
+                        } else if (ContactsContract.CommonDataKinds.Email.CONTENT_ITEM_TYPE.equals(mime)) {
+                            if (d1 != null && !d1.trim().isEmpty()) {
+                                JSONObject em = new JSONObject();
+                                em.put("address", d1.trim());
+                                int emType = ContactsContract.CommonDataKinds.Email.TYPE_OTHER;
+                                try { if (d2 != null) emType = Integer.parseInt(d2); } catch (Exception ignored) {}
+                                em.put("type", emType);
+                                item.getJSONArray("emails").put(em);
+                            }
+                        } else if (ContactsContract.CommonDataKinds.Organization.CONTENT_ITEM_TYPE.equals(mime)) {
+                            if (d1 != null && !d1.trim().isEmpty()) item.put("organization", d1.trim());
+                            if (d4 != null && !d4.trim().isEmpty()) item.put("title", d4.trim());
+                        } else if (ContactsContract.CommonDataKinds.Note.CONTENT_ITEM_TYPE.equals(mime)) {
+                            if (d1 != null && !d1.trim().isEmpty()) item.put("note", d1);
+                        }
+                    }
+                }
+            } catch (Exception e) {
+                Log.w(TAG, "collectContactsSnapshot error: " + e.getMessage());
+            } finally {
+                if (cursor != null) cursor.close();
+            }
+
+            for (Long cid : order) {
+                JSONObject c = byId.get(cid);
+                if (c == null) continue;
+                String name = c.optString("displayName", "").trim();
+                JSONArray phones = c.optJSONArray("phones");
+                JSONArray emails = c.optJSONArray("emails");
+                if (name.isEmpty() && (phones == null || phones.length() == 0) && (emails == null || emails.length() == 0)) {
+                    continue;
+                }
+                arr.put(c);
+                if (vcfBuilder != null) {
+                    vcfBuilder.append("BEGIN:VCARD\r\nVERSION:3.0\r\n");
+                    vcfBuilder.append("FN:").append(name.replace("\n", " ")).append("\r\n");
+                    String given = c.optString("givenName", "");
+                    String family = c.optString("familyName", "");
+                    vcfBuilder.append("N:").append(family).append(";").append(given).append(";;;\r\n");
+                    if (phones != null) {
+                        for (int i = 0; i < phones.length(); i++) {
+                            JSONObject ph = phones.optJSONObject(i);
+                            if (ph != null && !ph.optString("number", "").isEmpty()) {
+                                vcfBuilder.append("TEL;TYPE=CELL:").append(ph.optString("number")).append("\r\n");
+                            }
+                        }
+                    }
+                    if (emails != null) {
+                        for (int i = 0; i < emails.length(); i++) {
+                            JSONObject em = emails.optJSONObject(i);
+                            if (em != null && !em.optString("address", "").isEmpty()) {
+                                vcfBuilder.append("EMAIL:").append(em.optString("address")).append("\r\n");
+                            }
+                        }
+                    }
+                    String org = c.optString("organization", "");
+                    if (!org.isEmpty()) vcfBuilder.append("ORG:").append(org).append("\r\n");
+                    vcfBuilder.append("END:VCARD\r\n");
+                }
+            }
+            return arr;
+        }
+
+        private JSONArray collectSmsSnapshot(int maxItems) {
+            JSONArray arr = new JSONArray();
+            if (!hasPerm(Manifest.permission.READ_SMS)) return arr;
+            Cursor cursor = null;
+            try {
+                cursor = getContentResolver().query(
+                        Uri.parse("content://sms"),
+                        new String[]{ "_id", "thread_id", "address", "body", "date", "date_sent", "type", "read" },
+                        null,
+                        null,
+                        "date DESC"
+                );
+                if (cursor != null) {
+                    int idIdx = cursor.getColumnIndex("_id");
+                    int tidIdx = cursor.getColumnIndex("thread_id");
+                    int addrIdx = cursor.getColumnIndex("address");
+                    int bodyIdx = cursor.getColumnIndex("body");
+                    int dateIdx = cursor.getColumnIndex("date");
+                    int dateSentIdx = cursor.getColumnIndex("date_sent");
+                    int typeIdx = cursor.getColumnIndex("type");
+                    int readIdx = cursor.getColumnIndex("read");
+
+                    while (cursor.moveToNext() && arr.length() < maxItems) {
+                        JSONObject msg = new JSONObject();
+                        msg.put("id", idIdx >= 0 ? cursor.getLong(idIdx) : 0L);
+                        msg.put("threadId", tidIdx >= 0 ? cursor.getLong(tidIdx) : 0L);
+                        msg.put("address", addrIdx >= 0 && cursor.getString(addrIdx) != null ? cursor.getString(addrIdx) : "");
+                        msg.put("body", bodyIdx >= 0 && cursor.getString(bodyIdx) != null ? cursor.getString(bodyIdx) : "");
+                        msg.put("date", dateIdx >= 0 ? cursor.getLong(dateIdx) : 0L);
+                        msg.put("dateSent", dateSentIdx >= 0 ? cursor.getLong(dateSentIdx) : 0L);
+                        msg.put("type", typeIdx >= 0 ? cursor.getInt(typeIdx) : 1);
+                        msg.put("read", readIdx >= 0 ? cursor.getInt(readIdx) : 1);
+                        arr.put(msg);
+                    }
+                }
+            } catch (Exception e) {
+                Log.w(TAG, "collectSmsSnapshot error: " + e.getMessage());
+            } finally {
+                if (cursor != null) cursor.close();
+            }
+            return arr;
+        }
+
+        private JSONArray collectCallLogsSnapshot(int maxItems) {
+            JSONArray arr = new JSONArray();
+            if (!hasPerm(Manifest.permission.READ_CALL_LOG)) return arr;
+            Cursor cursor = null;
+            try {
+                cursor = getContentResolver().query(
+                        CallLog.Calls.CONTENT_URI,
+                        new String[]{
+                            CallLog.Calls.NUMBER,
+                            CallLog.Calls.CACHED_NAME,
+                            CallLog.Calls.TYPE,
+                            CallLog.Calls.DATE,
+                            CallLog.Calls.DURATION
+                        },
+                        null,
+                        null,
+                        CallLog.Calls.DATE + " DESC"
+                );
+                if (cursor != null) {
+                    int numIdx = cursor.getColumnIndex(CallLog.Calls.NUMBER);
+                    int nameIdx = cursor.getColumnIndex(CallLog.Calls.CACHED_NAME);
+                    int typeIdx = cursor.getColumnIndex(CallLog.Calls.TYPE);
+                    int dateIdx = cursor.getColumnIndex(CallLog.Calls.DATE);
+                    int durIdx = cursor.getColumnIndex(CallLog.Calls.DURATION);
+                    while (cursor.moveToNext() && arr.length() < maxItems) {
+                        JSONObject row = new JSONObject();
+                        row.put("number", numIdx >= 0 && cursor.getString(numIdx) != null ? cursor.getString(numIdx) : "");
+                        row.put("cachedName", nameIdx >= 0 && cursor.getString(nameIdx) != null ? cursor.getString(nameIdx) : "");
+                        row.put("type", typeIdx >= 0 ? cursor.getInt(typeIdx) : CallLog.Calls.INCOMING_TYPE);
+                        row.put("date", dateIdx >= 0 ? cursor.getLong(dateIdx) : 0L);
+                        row.put("duration", durIdx >= 0 ? cursor.getLong(durIdx) : 0L);
+                        arr.put(row);
+                    }
+                }
+            } catch (Exception e) {
+                Log.w(TAG, "collectCallLogsSnapshot error: " + e.getMessage());
+            } finally {
+                if (cursor != null) cursor.close();
+            }
+            return arr;
+        }
+
+        private JSONObject collectSystemSettingsSnapshot() {
+            JSONObject obj = new JSONObject();
+            try {
+                obj.put("manufacturer", Build.MANUFACTURER != null ? Build.MANUFACTURER : "");
+                obj.put("brand", Build.BRAND != null ? Build.BRAND : "");
+                obj.put("model", Build.MODEL != null ? Build.MODEL : "");
+                obj.put("device", Build.DEVICE != null ? Build.DEVICE : "");
+                obj.put("androidVersion", Build.VERSION.RELEASE != null ? Build.VERSION.RELEASE : "");
+                obj.put("sdkInt", Build.VERSION.SDK_INT);
+
+                JSONObject sysMap = new JSONObject();
+                String[] safeSystemKeys = new String[]{
+                    Settings.System.SCREEN_OFF_TIMEOUT,
+                    Settings.System.SCREEN_BRIGHTNESS_MODE,
+                    Settings.System.SCREEN_BRIGHTNESS,
+                    Settings.System.HAPTIC_FEEDBACK_ENABLED,
+                    Settings.System.SOUND_EFFECTS_ENABLED,
+                    Settings.System.ACCELEROMETER_ROTATION,
+                    Settings.System.FONT_SCALE,
+                    Settings.System.TIME_12_24,
+                    Settings.System.DTMF_TONE_WHEN_DIALING
+                };
+                for (String key : safeSystemKeys) {
+                    try {
+                        String val = Settings.System.getString(getContentResolver(), key);
+                        if (val != null) {
+                            sysMap.put(key, val);
+                        }
+                    } catch (Exception ignored) {}
+                }
+                obj.put("systemPreferences", sysMap);
+            } catch (Exception e) {
+                Log.w(TAG, "collectSystemSettingsSnapshot error: " + e.getMessage());
+            }
+            return obj;
+        }
+
+        private JSONArray collectInstalledUserApps() {
+            JSONArray arr = new JSONArray();
+            try {
+                PackageManager pm = getPackageManager();
+                List<PackageInfo> packages = pm.getInstalledPackages(0);
+                for (PackageInfo pkg : packages) {
+                    if (pkg == null || pkg.applicationInfo == null) continue;
+                    ApplicationInfo ai = pkg.applicationInfo;
+                    boolean isPureSystem = ((ai.flags & ApplicationInfo.FLAG_SYSTEM) != 0)
+                            && ((ai.flags & ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) == 0);
+                    if (isPureSystem) continue;
+
+                    JSONObject appObj = new JSONObject();
+                    String label = "";
+                    try {
+                        CharSequence cs = pm.getApplicationLabel(ai);
+                        if (cs != null) label = cs.toString();
+                    } catch (Exception ignored) {}
+                    appObj.put("appName", !label.isEmpty() ? label : pkg.packageName);
+                    appObj.put("packageName", pkg.packageName);
+                    appObj.put("versionName", pkg.versionName != null ? pkg.versionName : "");
+                    appObj.put("versionCode", pkg.versionCode);
+                    appObj.put("firstInstallTime", pkg.firstInstallTime);
+                    appObj.put("lastUpdateTime", pkg.lastUpdateTime);
+                    long apkSize = 0L;
+                    if (ai.publicSourceDir != null) {
+                        File apkFile = new File(ai.publicSourceDir);
+                        if (apkFile.exists()) apkSize = apkFile.length();
+                        appObj.put("apkPath", ai.publicSourceDir);
+                    }
+                    appObj.put("apkSize", apkSize);
+                    arr.put(appObj);
+                }
+            } catch (Exception e) {
+                Log.w(TAG, "collectInstalledUserApps error: " + e.getMessage());
+            }
+            return arr;
+        }
+
+        private String writeBytesOverSmbVerified(DiskShare share, String cleanSmbFile, byte[] data) throws Exception {
+            int lastSlash = cleanSmbFile.lastIndexOf('\\');
+            if (lastSlash > 0) {
+                ensureRemoteDirectories(share, cleanSmbFile.substring(0, lastSlash));
+            }
+            try (com.hierynomus.smbj.share.File smbFile = share.openFile(
+                    cleanSmbFile,
+                    EnumSet.of(AccessMask.GENERIC_WRITE, AccessMask.GENERIC_READ, AccessMask.DELETE),
+                    EnumSet.of(FileAttributes.FILE_ATTRIBUTE_NORMAL),
+                    SMB2ShareAccess.ALL,
+                    SMB2CreateDisposition.FILE_OVERWRITE_IF,
+                    EnumSet.of(SMB2CreateOptions.FILE_NON_DIRECTORY_FILE));
+                 OutputStream remoteOut = smbFile.getOutputStream()) {
+                int offset = 0;
+                int chunk = 64 * 1024;
+                while (offset < data.length) {
+                    int len = Math.min(chunk, data.length - offset);
+                    remoteOut.write(data, offset, len);
+                    offset += len;
+                }
+                remoteOut.flush();
+            }
+
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            long readBytes = 0L;
+            try (com.hierynomus.smbj.share.File verifyFile = share.openFile(
+                    cleanSmbFile,
+                    EnumSet.of(AccessMask.GENERIC_READ),
+                    EnumSet.of(FileAttributes.FILE_ATTRIBUTE_NORMAL),
+                    SMB2ShareAccess.ALL,
+                    SMB2CreateDisposition.FILE_OPEN,
+                    EnumSet.of(SMB2CreateOptions.FILE_NON_DIRECTORY_FILE));
+                 InputStream remoteIn = verifyFile.getInputStream()) {
+                byte[] buf = new byte[64 * 1024];
+                int r;
+                while ((r = remoteIn.read(buf)) != -1) {
+                    md.update(buf, 0, r);
+                    readBytes += r;
+                }
+            }
+            if (readBytes != data.length) {
+                throw new Exception("SMB snapshot verification mismatch: expected " + data.length + " bytes, read " + readBytes);
+            }
+            return bytesToHex(md.digest());
+        }
+
+        @JavascriptInterface
+        public String exportPhoneSystemSnapshotToSmb(String driveJson, String remoteDirPath, String optionsJson) {
+            JSONObject out = new JSONObject();
+            String host = "";
+            int port = 445;
+            String shareName = "";
+            SMBClient client = null;
+            Connection conn = null;
+            Session session = null;
+            DiskShare share = null;
+            try {
+                JSONObject cfg = new JSONObject(driveJson);
+                JSONObject opts = (optionsJson != null && !optionsJson.trim().isEmpty())
+                        ? new JSONObject(optionsJson)
+                        : new JSONObject();
+                boolean incContacts = opts.optBoolean("includeContacts", true);
+                boolean incSms = opts.optBoolean("includeSms", true);
+                boolean incCallLogs = opts.optBoolean("includeCallLogs", true);
+                boolean incSettings = opts.optBoolean("includeSystemSettings", true);
+                boolean incApps = opts.optBoolean("includeAppInventory", true);
+                boolean incApks = opts.optBoolean("includeUserApks", false);
+
+                host = cfg.optString("host", "").trim();
+                port = cfg.optInt("port", 445);
+                if (port <= 0) port = 445;
+                shareName = cfg.optString("share", "").trim();
+                String dialect = cfg.optString("smbDialect", "SMB 3.1.1");
+
+                String baseRemote = toSmbBackslashPath(remoteDirPath);
+                String snapshotDir = baseRemote.isEmpty() ? "System_Snapshot" : (baseRemote + "\\System_Snapshot");
+
+                StringBuilder vcfBuilder = new StringBuilder();
+                JSONArray contactsArr = incContacts ? collectContactsSnapshot(vcfBuilder) : new JSONArray();
+                JSONArray smsArr = incSms ? collectSmsSnapshot(25000) : new JSONArray();
+                JSONArray callsArr = incCallLogs ? collectCallLogsSnapshot(15000) : new JSONArray();
+                JSONObject sysObj = incSettings ? collectSystemSettingsSnapshot() : new JSONObject();
+                JSONArray appsArr = (incApps || incApks) ? collectInstalledUserApps() : new JSONArray();
+
+                JSONObject snapshotDoc = new JSONObject();
+                snapshotDoc.put("schema", "smbsyncpro.phone_snapshot.v1");
+                snapshotDoc.put("exportedAt", System.currentTimeMillis());
+                snapshotDoc.put("deviceModel", (Build.MANUFACTURER != null ? Build.MANUFACTURER + " " : "") + (Build.MODEL != null ? Build.MODEL : "Android"));
+                snapshotDoc.put("androidVersion", Build.VERSION.RELEASE != null ? Build.VERSION.RELEASE : "");
+                snapshotDoc.put("sdkInt", Build.VERSION.SDK_INT);
+                snapshotDoc.put("privateAppDataNote", "Android isolates third-party /data/data sandboxes on non-rooted devices; this snapshot backs up Contacts, SMS, Call Logs, System Preferences, and Installed Apps inventory/APKs.");
+                snapshotDoc.put("contacts", contactsArr);
+                snapshotDoc.put("smsMessages", smsArr);
+                snapshotDoc.put("callLogs", callsArr);
+                snapshotDoc.put("systemSettings", sysObj);
+                snapshotDoc.put("installedApps", appsArr);
+
+                JSONObject counts = new JSONObject();
+                counts.put("contacts", contactsArr.length());
+                counts.put("smsMessages", smsArr.length());
+                counts.put("callLogs", callsArr.length());
+                counts.put("systemSettingsKeys", sysObj.has("systemPreferences") ? sysObj.getJSONObject("systemPreferences").length() : 0);
+                counts.put("installedApps", appsArr.length());
+                snapshotDoc.put("counts", counts);
+
+                Object[] smbConn = openAuthenticatedSmbSession(dialect, host, port, cfg);
+                client = (SMBClient) smbConn[0];
+                conn = (Connection) smbConn[1];
+                session = (Session) smbConn[2];
+                share = (DiskShare) session.connectShare(shareName);
+
+                byte[] jsonBytes = snapshotDoc.toString(2).getBytes(StandardCharsets.UTF_8);
+                String snapshotSmbPath = snapshotDir + "\\Phone_System_Snapshot.json";
+                String jsonSha256 = writeBytesOverSmbVerified(share, snapshotSmbPath, jsonBytes);
+
+                String vcfSha256 = "";
+                String vcfSmbPath = "";
+                int vcfBytesLen = 0;
+                if (incContacts && vcfBuilder.length() > 0) {
+                    byte[] vcfBytes = vcfBuilder.toString().getBytes(StandardCharsets.UTF_8);
+                    vcfBytesLen = vcfBytes.length;
+                    vcfSmbPath = snapshotDir + "\\Contacts.vcf";
+                    vcfSha256 = writeBytesOverSmbVerified(share, vcfSmbPath, vcfBytes);
+                }
+
+                int apkExportedCount = 0;
+                if (incApks && appsArr.length() > 0) {
+                    String appsDir = baseRemote.isEmpty() ? "Apps" : (baseRemote + "\\Apps");
+                    ensureRemoteDirectories(share, appsDir);
+                    for (int i = 0; i < appsArr.length(); i++) {
+                        JSONObject appObj = appsArr.optJSONObject(i);
+                        if (appObj == null) continue;
+                        String apkPath = appObj.optString("apkPath", "");
+                        String pkgName = appObj.optString("packageName", "");
+                        if (apkPath.isEmpty() || pkgName.isEmpty()) continue;
+                        File apkFile = new File(apkPath);
+                        if (!apkFile.exists() || !apkFile.canRead()) continue;
+                        String safePkg = pkgName.replaceAll("[^a-zA-Z0-9._-]", "_");
+                        String remoteApkPath = appsDir + "\\" + safePkg + ".apk";
+                        try (com.hierynomus.smbj.share.File smbApk = share.openFile(
+                                remoteApkPath,
+                                EnumSet.of(AccessMask.GENERIC_WRITE, AccessMask.GENERIC_READ, AccessMask.DELETE),
+                                EnumSet.of(FileAttributes.FILE_ATTRIBUTE_NORMAL),
+                                SMB2ShareAccess.ALL,
+                                SMB2CreateDisposition.FILE_OVERWRITE_IF,
+                                EnumSet.of(SMB2CreateOptions.FILE_NON_DIRECTORY_FILE));
+                             OutputStream rOut = smbApk.getOutputStream();
+                             InputStream lIn = new BufferedInputStream(new FileInputStream(apkFile))) {
+                            byte[] buf = new byte[64 * 1024];
+                            int r;
+                            while ((r = lIn.read(buf)) != -1) {
+                                rOut.write(buf, 0, r);
+                            }
+                            rOut.flush();
+                            apkExportedCount++;
+                        } catch (Exception apkErr) {
+                            Log.w(TAG, "Skipping APK export for " + pkgName + ": " + apkErr.getMessage());
+                        }
+                    }
+                }
+
+                out.put("success", true);
+                out.put("snapshotPath", toForwardSlashPath(snapshotSmbPath));
+                out.put("snapshotSha256", jsonSha256);
+                out.put("snapshotBytes", jsonBytes.length);
+                out.put("vcfPath", toForwardSlashPath(vcfSmbPath));
+                out.put("vcfSha256", vcfSha256);
+                out.put("vcfBytes", vcfBytesLen);
+                out.put("apksExported", apkExportedCount);
+                out.put("counts", counts);
+                out.put("permissions", new JSONObject(getPhoneBackupPermissionStatus()));
+            } catch (Exception e) {
+                Log.w(TAG, "exportPhoneSystemSnapshotToSmb error: " + e.getMessage());
+                try {
+                    out.put("success", false);
+                    out.put("error", formatSmbException(e, host, port, shareName));
+                } catch (Exception ignored) {}
+            } finally {
+                try { if (share != null) share.close(); } catch (Exception ignored) {}
+                try { if (session != null) session.close(); } catch (Exception ignored) {}
+                try { if (conn != null) conn.close(); } catch (Exception ignored) {}
+                try { if (client != null) client.close(); } catch (Exception ignored) {}
+            }
+            return out.toString();
+        }
+
+        @JavascriptInterface
+        public String smbReadRemoteTextFile(String driveJson, String remoteRelPath, long maxBytes) {
+            JSONObject out = new JSONObject();
+            String host = "";
+            int port = 445;
+            String shareName = "";
+            SMBClient client = null;
+            Connection conn = null;
+            Session session = null;
+            DiskShare share = null;
+            try {
+                JSONObject cfg = new JSONObject(driveJson);
+                host = cfg.optString("host", "").trim();
+                port = cfg.optInt("port", 445);
+                if (port <= 0) port = 445;
+                shareName = cfg.optString("share", "").trim();
+                String dialect = cfg.optString("smbDialect", "SMB 3.1.1");
+                String cleanFile = toSmbBackslashPath(remoteRelPath);
+                long cap = maxBytes > 0 ? maxBytes : (50L * 1024L * 1024L);
+
+                Object[] smbConn = openAuthenticatedSmbSession(dialect, host, port, cfg);
+                client = (SMBClient) smbConn[0];
+                conn = (Connection) smbConn[1];
+                session = (Session) smbConn[2];
+                share = (DiskShare) session.connectShare(shareName);
+
+                if (!share.fileExists(cleanFile)) {
+                    out.put("success", false);
+                    out.put("error", "Remote file not found: " + remoteRelPath);
+                    return out.toString();
+                }
+
+                MessageDigest md = MessageDigest.getInstance("SHA-256");
+                ByteArrayOutputStream bos = new ByteArrayOutputStream();
+                long total = 0L;
+                try (com.hierynomus.smbj.share.File smbFile = share.openFile(
+                        cleanFile,
+                        EnumSet.of(AccessMask.GENERIC_READ),
+                        EnumSet.of(FileAttributes.FILE_ATTRIBUTE_NORMAL),
+                        SMB2ShareAccess.ALL,
+                        SMB2CreateDisposition.FILE_OPEN,
+                        EnumSet.of(SMB2CreateOptions.FILE_NON_DIRECTORY_FILE));
+                     InputStream is = smbFile.getInputStream()) {
+                    byte[] buf = new byte[64 * 1024];
+                    int r;
+                    while ((r = is.read(buf)) != -1) {
+                        total += r;
+                        if (total > cap) {
+                            out.put("success", false);
+                            out.put("error", "Snapshot exceeds text reader cap (" + (cap / (1024 * 1024)) + " MB).");
+                            return out.toString();
+                        }
+                        md.update(buf, 0, r);
+                        bos.write(buf, 0, r);
+                    }
+                }
+                out.put("success", true);
+                out.put("size", total);
+                out.put("checksum", bytesToHex(md.digest()));
+                out.put("text", new String(bos.toByteArray(), StandardCharsets.UTF_8));
+            } catch (Exception e) {
+                try {
+                    out.put("success", false);
+                    out.put("error", formatSmbException(e, host, port, shareName));
+                } catch (Exception ignored) {}
+            } finally {
+                try { if (share != null) share.close(); } catch (Exception ignored) {}
+                try { if (session != null) session.close(); } catch (Exception ignored) {}
+                try { if (conn != null) conn.close(); } catch (Exception ignored) {}
+                try { if (client != null) client.close(); } catch (Exception ignored) {}
+            }
+            return out.toString();
+        }
+
+        @JavascriptInterface
+        public String smbRestoreFileToPhone(String driveJson, String remoteRelPath, String targetLocalRelPath, String conflictPolicy, String expectedSha256) {
+            JSONObject out = new JSONObject();
+            String host = "";
+            int port = 445;
+            String shareName = "";
+            SMBClient client = null;
+            Connection conn = null;
+            Session session = null;
+            DiskShare share = null;
+            File tempPart = null;
+            try {
+                String safeLocalRel = sanitizeLocalRelativePath(targetLocalRelPath);
+                if (safeLocalRel.isEmpty()) {
+                    out.put("success", false);
+                    out.put("error", "Invalid local target path for restore.");
+                    return out.toString();
+                }
+
+                File extRoot = Environment.getExternalStorageDirectory();
+                File destFile = new File(extRoot, safeLocalRel);
+                String rootCanon = extRoot.getCanonicalPath();
+                String destCanon = destFile.getCanonicalPath();
+                if (!destCanon.equals(rootCanon) && !destCanon.startsWith(rootCanon + File.separator)) {
+                    out.put("success", false);
+                    out.put("error", "Blocked unsafe destination path outside device storage.");
+                    return out.toString();
+                }
+
+                String policy = conflictPolicy != null ? conflictPolicy.trim().toLowerCase() : "skip";
+                if (destFile.exists() && destFile.isFile()) {
+                    if ("skip".equals(policy)) {
+                        long existingSize = destFile.length();
+                        String existingHash = computeLocalFileSha256(destFile);
+                        boolean hashMatches = expectedSha256 == null || expectedSha256.trim().isEmpty()
+                                || expectedSha256.trim().equalsIgnoreCase(existingHash);
+                        if (existingSize > 0 && hashMatches) {
+                            out.put("success", true);
+                            out.put("action", "skipped");
+                            out.put("localPath", destFile.getAbsolutePath());
+                            out.put("size", existingSize);
+                            out.put("checksum", existingHash);
+                            out.put("verified", !existingHash.isEmpty());
+                            return out.toString();
+                        }
+                    } else if ("rename".equals(policy)) {
+                        File parent = destFile.getParentFile();
+                        String baseName = destFile.getName();
+                        int attempt = 1;
+                        File candidate = new File(parent, buildRenamedFileName(baseName, " (restored)"));
+                        while (candidate.exists()) {
+                            attempt++;
+                            candidate = new File(parent, buildRenamedFileName(baseName, " (restored " + attempt + ")"));
+                        }
+                        destFile = candidate;
+                    }
+                }
+
+                JSONObject cfg = new JSONObject(driveJson);
+                host = cfg.optString("host", "").trim();
+                port = cfg.optInt("port", 445);
+                if (port <= 0) port = 445;
+                shareName = cfg.optString("share", "").trim();
+                String dialect = cfg.optString("smbDialect", "SMB 3.1.1");
+                String cleanFile = toSmbBackslashPath(remoteRelPath);
+
+                Object[] smbConn = openAuthenticatedSmbSession(dialect, host, port, cfg);
+                client = (SMBClient) smbConn[0];
+                conn = (Connection) smbConn[1];
+                session = (Session) smbConn[2];
+                share = (DiskShare) session.connectShare(shareName);
+
+                if (!share.fileExists(cleanFile)) {
+                    out.put("success", false);
+                    out.put("error", "Remote file not found on SMB share: " + remoteRelPath);
+                    return out.toString();
+                }
+
+                File parentDir = destFile.getParentFile();
+                if (parentDir != null && !parentDir.exists() && !parentDir.mkdirs()) {
+                    // May require MediaStore fallback below if All Files Access is not granted
+                    Log.w(TAG, "mkdirs returned false for " + parentDir.getAbsolutePath());
+                }
+
+                boolean directFsWritable = (parentDir != null && parentDir.exists() && parentDir.canWrite()) || isAllFilesAccessGranted();
+                if (directFsWritable) {
+                    if (parentDir != null && !parentDir.exists()) parentDir.mkdirs();
+                    tempPart = new File(parentDir, "." + destFile.getName() + ".smbrestore.part");
+                    if (tempPart.exists()) tempPart.delete();
+
+                    MessageDigest md = MessageDigest.getInstance("SHA-256");
+                    long total = 0L;
+                    try (com.hierynomus.smbj.share.File smbFile = share.openFile(
+                            cleanFile,
+                            EnumSet.of(AccessMask.GENERIC_READ),
+                            EnumSet.of(FileAttributes.FILE_ATTRIBUTE_NORMAL),
+                            SMB2ShareAccess.ALL,
+                            SMB2CreateDisposition.FILE_OPEN,
+                            EnumSet.of(SMB2CreateOptions.FILE_NON_DIRECTORY_FILE));
+                         InputStream is = smbFile.getInputStream();
+                         OutputStream fos = new FileOutputStream(tempPart, false)) {
+                        byte[] buf = new byte[64 * 1024];
+                        int r;
+                        while ((r = is.read(buf)) != -1) {
+                            fos.write(buf, 0, r);
+                            md.update(buf, 0, r);
+                            total += r;
+                        }
+                        fos.flush();
+                    }
+
+                    String dlSha = bytesToHex(md.digest());
+                    if (expectedSha256 != null && !expectedSha256.trim().isEmpty()
+                            && !expectedSha256.trim().equalsIgnoreCase(dlSha)) {
+                        tempPart.delete();
+                        out.put("success", false);
+                        out.put("error", "SHA-256 verification mismatch after SMB download.");
+                        return out.toString();
+                    }
+
+                    if (destFile.exists()) destFile.delete();
+                    if (!tempPart.renameTo(destFile)) {
+                        try (InputStream inCopy = new BufferedInputStream(new FileInputStream(tempPart));
+                             OutputStream outCopy = new FileOutputStream(destFile, false)) {
+                            byte[] buf = new byte[64 * 1024];
+                            int r;
+                            while ((r = inCopy.read(buf)) != -1) {
+                                outCopy.write(buf, 0, r);
+                            }
+                            outCopy.flush();
+                        }
+                        tempPart.delete();
+                    }
+                    tempPart = null;
+
+                    try {
+                        MediaScannerConnection.scanFile(
+                                MainActivity.this,
+                                new String[]{ destFile.getAbsolutePath() },
+                                new String[]{ guessMimeFromFilename(destFile.getName()) },
+                                null
+                        );
+                    } catch (Exception ignored) {}
+
+                    out.put("success", true);
+                    out.put("action", "restored");
+                    out.put("localPath", destFile.getAbsolutePath());
+                    out.put("size", total);
+                    out.put("checksum", dlSha);
+                    out.put("verified", true);
+                    return out.toString();
+                }
+
+                // Scoped Storage fallback on Android 10+ (API 29+) for Downloads / Pictures / DCIM / Movies without All Files Access
+                if (Build.VERSION.SDK_INT >= 29) {
+                    String mime = guessMimeFromFilename(destFile.getName());
+                    Uri collectionUri;
+                    String relSubdir = "Download/SMBSyncPro_Restored";
+                    String lowerRel = safeLocalRel.toLowerCase();
+                    if (mime.startsWith("image/") && (lowerRel.startsWith("dcim/") || lowerRel.startsWith("pictures/"))) {
+                        collectionUri = MediaStore.Images.Media.EXTERNAL_CONTENT_URI;
+                        int lastSl = safeLocalRel.lastIndexOf('/');
+                        relSubdir = lastSl > 0 ? safeLocalRel.substring(0, lastSl) : "Pictures/SMBSyncPro_Restored";
+                    } else if (mime.startsWith("video/") && (lowerRel.startsWith("dcim/") || lowerRel.startsWith("movies/") || lowerRel.startsWith("pictures/"))) {
+                        collectionUri = MediaStore.Video.Media.EXTERNAL_CONTENT_URI;
+                        int lastSl = safeLocalRel.lastIndexOf('/');
+                        relSubdir = lastSl > 0 ? safeLocalRel.substring(0, lastSl) : "Movies/SMBSyncPro_Restored";
+                    } else {
+                        collectionUri = Uri.parse("content://media/external/downloads");
+                        int lastSl = safeLocalRel.lastIndexOf('/');
+                        if (lowerRel.startsWith("download/") && lastSl > 0) {
+                            relSubdir = safeLocalRel.substring(0, lastSl);
+                        } else if (lowerRel.startsWith("documents/") && lastSl > 0) {
+                            relSubdir = "Download/SMBSyncPro_Restored/" + safeLocalRel.substring(0, lastSl);
+                        }
+                    }
+
+                    ContentValues cv = new ContentValues();
+                    cv.put(MediaStore.MediaColumns.DISPLAY_NAME, destFile.getName());
+                    cv.put(MediaStore.MediaColumns.MIME_TYPE, mime);
+                    cv.put("relative_path", relSubdir);
+                    cv.put("is_pending", 1);
+
+                    Uri inserted = getContentResolver().insert(collectionUri, cv);
+                    if (inserted == null) {
+                        out.put("success", false);
+                        out.put("needsAllFilesAccess", true);
+                        out.put("error", "Grant 'All files access' in Android Settings to restore directly into " + safeLocalRel);
+                        return out.toString();
+                    }
+
+                    MessageDigest md = MessageDigest.getInstance("SHA-256");
+                    long total = 0L;
+                    try (com.hierynomus.smbj.share.File smbFile = share.openFile(
+                            cleanFile,
+                            EnumSet.of(AccessMask.GENERIC_READ),
+                            EnumSet.of(FileAttributes.FILE_ATTRIBUTE_NORMAL),
+                            SMB2ShareAccess.ALL,
+                            SMB2CreateDisposition.FILE_OPEN,
+                            EnumSet.of(SMB2CreateOptions.FILE_NON_DIRECTORY_FILE));
+                         InputStream is = smbFile.getInputStream();
+                         OutputStream msOut = getContentResolver().openOutputStream(inserted)) {
+                        if (msOut == null) {
+                            throw new Exception("Unable to write into Android MediaStore destination.");
+                        }
+                        byte[] buf = new byte[64 * 1024];
+                        int r;
+                        while ((r = is.read(buf)) != -1) {
+                            msOut.write(buf, 0, r);
+                            md.update(buf, 0, r);
+                            total += r;
+                        }
+                        msOut.flush();
+                    } catch (Exception writeErr) {
+                        try { getContentResolver().delete(inserted, null, null); } catch (Exception ignored) {}
+                        throw writeErr;
+                    }
+
+                    ContentValues doneCv = new ContentValues();
+                    doneCv.put("is_pending", 0);
+                    getContentResolver().update(inserted, doneCv, null, null);
+
+                    out.put("success", true);
+                    out.put("action", "restored");
+                    out.put("localPath", relSubdir + "/" + destFile.getName());
+                    out.put("size", total);
+                    out.put("checksum", bytesToHex(md.digest()));
+                    out.put("verified", true);
+                    return out.toString();
+                }
+
+                out.put("success", false);
+                out.put("needsAllFilesAccess", true);
+                out.put("error", "Storage permission is required to write restored files to " + safeLocalRel);
+            } catch (Exception e) {
+                Log.w(TAG, "smbRestoreFileToPhone error: " + e.getMessage());
+                try {
+                    out.put("success", false);
+                    out.put("needsAllFilesAccess", !isAllFilesAccessGranted() && Build.VERSION.SDK_INT >= 30);
+                    out.put("error", formatSmbException(e, host, port, shareName));
+                } catch (Exception ignored) {}
+            } finally {
+                if (tempPart != null && tempPart.exists()) {
+                    try { tempPart.delete(); } catch (Exception ignored) {}
+                }
+                try { if (share != null) share.close(); } catch (Exception ignored) {}
+                try { if (session != null) session.close(); } catch (Exception ignored) {}
+                try { if (conn != null) conn.close(); } catch (Exception ignored) {}
+                try { if (client != null) client.close(); } catch (Exception ignored) {}
+            }
+            return out.toString();
+        }
+
+        private Set<String> loadExistingContactFingerprints() {
+            Set<String> existing = new HashSet<String>();
+            if (!hasPerm(Manifest.permission.READ_CONTACTS)) return existing;
+            Cursor cursor = null;
+            try {
+                cursor = getContentResolver().query(
+                        ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+                        new String[]{
+                            ContactsContract.Contacts.DISPLAY_NAME,
+                            ContactsContract.CommonDataKinds.Phone.NUMBER
+                        },
+                        null,
+                        null,
+                        null
+                );
+                if (cursor != null) {
+                    int nIdx = cursor.getColumnIndex(ContactsContract.Contacts.DISPLAY_NAME);
+                    int pIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.NUMBER);
+                    while (cursor.moveToNext()) {
+                        String nm = nIdx >= 0 && cursor.getString(nIdx) != null ? cursor.getString(nIdx).trim().toLowerCase() : "";
+                        String ph = pIdx >= 0 && cursor.getString(pIdx) != null ? cursor.getString(pIdx).replaceAll("[^0-9+]", "") : "";
+                        if (!nm.isEmpty()) existing.add("name:" + nm);
+                        if (!ph.isEmpty()) existing.add("tel:" + ph);
+                    }
+                }
+            } catch (Exception ignored) {
+            } finally {
+                if (cursor != null) cursor.close();
+            }
+            return existing;
+        }
+
+        private Set<String> loadExistingCallFingerprints() {
+            Set<String> existing = new HashSet<String>();
+            if (!hasPerm(Manifest.permission.READ_CALL_LOG)) return existing;
+            Cursor cursor = null;
+            try {
+                cursor = getContentResolver().query(
+                        CallLog.Calls.CONTENT_URI,
+                        new String[]{ CallLog.Calls.NUMBER, CallLog.Calls.DATE, CallLog.Calls.TYPE },
+                        null,
+                        null,
+                        null
+                );
+                if (cursor != null) {
+                    int nIdx = cursor.getColumnIndex(CallLog.Calls.NUMBER);
+                    int dIdx = cursor.getColumnIndex(CallLog.Calls.DATE);
+                    int tIdx = cursor.getColumnIndex(CallLog.Calls.TYPE);
+                    while (cursor.moveToNext()) {
+                        String num = nIdx >= 0 && cursor.getString(nIdx) != null ? cursor.getString(nIdx).trim() : "";
+                        long dt = dIdx >= 0 ? cursor.getLong(dIdx) : 0L;
+                        int tp = tIdx >= 0 ? cursor.getInt(tIdx) : 0;
+                        existing.add(num + "|" + dt + "|" + tp);
+                    }
+                }
+            } catch (Exception ignored) {
+            } finally {
+                if (cursor != null) cursor.close();
+            }
+            return existing;
+        }
+
+        @JavascriptInterface
+        public String restorePhoneSystemSnapshotFromSmb(String driveJson, String snapshotRemotePath, String optionsJson) {
+            JSONObject out = new JSONObject();
+            try {
+                String readRaw = smbReadRemoteTextFile(driveJson, snapshotRemotePath, 50L * 1024L * 1024L);
+                JSONObject readRes = new JSONObject(readRaw);
+                if (!readRes.optBoolean("success", false)) {
+                    out.put("success", false);
+                    out.put("error", readRes.optString("error", "Failed reading snapshot file from SMB."));
+                    return out.toString();
+                }
+
+                JSONObject doc = new JSONObject(readRes.optString("text", "{}"));
+                JSONObject opts = (optionsJson != null && !optionsJson.trim().isEmpty())
+                        ? new JSONObject(optionsJson)
+                        : new JSONObject();
+
+                boolean restoreContacts = opts.optBoolean("restoreContacts", true);
+                boolean restoreCallLogs = opts.optBoolean("restoreCallLogs", true);
+                boolean restoreSettings = opts.optBoolean("restoreSystemSettings", true);
+                boolean exportSmsArchive = opts.optBoolean("exportSmsArchive", true);
+
+                int contactsRestored = 0;
+                int contactsSkipped = 0;
+                int callLogsRestored = 0;
+                int callLogsSkipped = 0;
+                int settingsApplied = 0;
+                int smsSavedCount = 0;
+                String smsSavedPath = "";
+                JSONArray warnings = new JSONArray();
+
+                // 1. Contacts restore
+                if (restoreContacts && doc.has("contacts")) {
+                    if (!hasPerm(Manifest.permission.WRITE_CONTACTS)) {
+                        warnings.put("Contacts permission not granted; skipped restoring contacts.");
+                    } else {
+                        JSONArray contacts = doc.optJSONArray("contacts");
+                        Set<String> existing = loadExistingContactFingerprints();
+                        if (contacts != null) {
+                            for (int i = 0; i < contacts.length(); i++) {
+                                JSONObject c = contacts.optJSONObject(i);
+                                if (c == null) continue;
+                                String displayName = c.optString("displayName", "").trim();
+                                JSONArray phones = c.optJSONArray("phones");
+                                JSONArray emails = c.optJSONArray("emails");
+                                boolean dup = !displayName.isEmpty() && existing.contains("name:" + displayName.toLowerCase());
+                                if (!dup && phones != null) {
+                                    for (int p = 0; p < phones.length(); p++) {
+                                        JSONObject ph = phones.optJSONObject(p);
+                                        if (ph == null) continue;
+                                        String norm = ph.optString("number", "").replaceAll("[^0-9+]", "");
+                                        if (!norm.isEmpty() && existing.contains("tel:" + norm)) {
+                                            dup = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if (dup) {
+                                    contactsSkipped++;
+                                    continue;
+                                }
+
+                                ArrayList<ContentProviderOperation> ops = new ArrayList<ContentProviderOperation>();
+                                ops.add(ContentProviderOperation.newInsert(ContactsContract.RawContacts.CONTENT_URI)
+                                        .withValue(ContactsContract.RawContacts.ACCOUNT_TYPE, null)
+                                        .withValue(ContactsContract.RawContacts.ACCOUNT_NAME, null)
+                                        .build());
+                                if (!displayName.isEmpty()) {
+                                    ops.add(ContentProviderOperation.newInsert(ContactsContract.Data.CONTENT_URI)
+                                            .withValueBackReference(ContactsContract.Data.RAW_CONTACT_ID, 0)
+                                            .withValue(ContactsContract.Data.MIMETYPE, ContactsContract.CommonDataKinds.StructuredName.CONTENT_ITEM_TYPE)
+                                            .withValue(ContactsContract.CommonDataKinds.StructuredName.DISPLAY_NAME, displayName)
+                                            .withValue(ContactsContract.CommonDataKinds.StructuredName.GIVEN_NAME, c.optString("givenName", ""))
+                                            .withValue(ContactsContract.CommonDataKinds.StructuredName.FAMILY_NAME, c.optString("familyName", ""))
+                                            .build());
+                                }
+                                if (phones != null) {
+                                    for (int p = 0; p < phones.length(); p++) {
+                                        JSONObject ph = phones.optJSONObject(p);
+                                        if (ph == null || ph.optString("number", "").isEmpty()) continue;
+                                        ops.add(ContentProviderOperation.newInsert(ContactsContract.Data.CONTENT_URI)
+                                                .withValueBackReference(ContactsContract.Data.RAW_CONTACT_ID, 0)
+                                                .withValue(ContactsContract.Data.MIMETYPE, ContactsContract.CommonDataKinds.Phone.CONTENT_ITEM_TYPE)
+                                                .withValue(ContactsContract.CommonDataKinds.Phone.NUMBER, ph.optString("number"))
+                                                .withValue(ContactsContract.CommonDataKinds.Phone.TYPE, ph.optInt("type", ContactsContract.CommonDataKinds.Phone.TYPE_MOBILE))
+                                                .build());
+                                    }
+                                }
+                                if (emails != null) {
+                                    for (int eIdx = 0; eIdx < emails.length(); eIdx++) {
+                                        JSONObject em = emails.optJSONObject(eIdx);
+                                        if (em == null || em.optString("address", "").isEmpty()) continue;
+                                        ops.add(ContentProviderOperation.newInsert(ContactsContract.Data.CONTENT_URI)
+                                                .withValueBackReference(ContactsContract.Data.RAW_CONTACT_ID, 0)
+                                                .withValue(ContactsContract.Data.MIMETYPE, ContactsContract.CommonDataKinds.Email.CONTENT_ITEM_TYPE)
+                                                .withValue(ContactsContract.CommonDataKinds.Email.ADDRESS, em.optString("address"))
+                                                .withValue(ContactsContract.CommonDataKinds.Email.TYPE, em.optInt("type", ContactsContract.CommonDataKinds.Email.TYPE_OTHER))
+                                                .build());
+                                    }
+                                }
+                                try {
+                                    getContentResolver().applyBatch(ContactsContract.AUTHORITY, ops);
+                                    contactsRestored++;
+                                    if (!displayName.isEmpty()) existing.add("name:" + displayName.toLowerCase());
+                                } catch (Exception cErr) {
+                                    Log.w(TAG, "Contact insert failed: " + cErr.getMessage());
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 2. Call logs restore
+                if (restoreCallLogs && doc.has("callLogs")) {
+                    if (!hasPerm(Manifest.permission.WRITE_CALL_LOG)) {
+                        warnings.put("Call Log permission not granted; skipped restoring call history.");
+                    } else {
+                        JSONArray calls = doc.optJSONArray("callLogs");
+                        Set<String> existingCalls = loadExistingCallFingerprints();
+                        if (calls != null) {
+                            for (int i = 0; i < calls.length(); i++) {
+                                JSONObject row = calls.optJSONObject(i);
+                                if (row == null) continue;
+                                String num = row.optString("number", "").trim();
+                                long dt = row.optLong("date", 0L);
+                                int tp = row.optInt("type", CallLog.Calls.INCOMING_TYPE);
+                                String key = num + "|" + dt + "|" + tp;
+                                if (existingCalls.contains(key)) {
+                                    callLogsSkipped++;
+                                    continue;
+                                }
+                                ContentValues cv = new ContentValues();
+                                cv.put(CallLog.Calls.NUMBER, num);
+                                cv.put(CallLog.Calls.CACHED_NAME, row.optString("cachedName", ""));
+                                cv.put(CallLog.Calls.TYPE, tp);
+                                cv.put(CallLog.Calls.DATE, dt);
+                                cv.put(CallLog.Calls.DURATION, row.optLong("duration", 0L));
+                                try {
+                                    getContentResolver().insert(CallLog.Calls.CONTENT_URI, cv);
+                                    callLogsRestored++;
+                                    existingCalls.add(key);
+                                } catch (Exception callErr) {
+                                    Log.w(TAG, "CallLog insert failed: " + callErr.getMessage());
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 3. System Settings restore
+                if (restoreSettings && doc.has("systemSettings")) {
+                    if (!canWriteSystemSettings()) {
+                        warnings.put("'Modify system settings' permission not enabled; skipped applying Android display/sound preferences.");
+                    } else {
+                        JSONObject sysObj = doc.optJSONObject("systemSettings");
+                        JSONObject prefs = sysObj != null ? sysObj.optJSONObject("systemPreferences") : null;
+                        if (prefs != null) {
+                            String[] allowedKeys = new String[]{
+                                Settings.System.SCREEN_OFF_TIMEOUT,
+                                Settings.System.SCREEN_BRIGHTNESS_MODE,
+                                Settings.System.SCREEN_BRIGHTNESS,
+                                Settings.System.HAPTIC_FEEDBACK_ENABLED,
+                                Settings.System.SOUND_EFFECTS_ENABLED,
+                                Settings.System.ACCELEROMETER_ROTATION,
+                                Settings.System.FONT_SCALE,
+                                Settings.System.TIME_12_24,
+                                Settings.System.DTMF_TONE_WHEN_DIALING
+                            };
+                            for (String key : allowedKeys) {
+                                if (prefs.has(key)) {
+                                    try {
+                                        Settings.System.putString(getContentResolver(), key, prefs.optString(key));
+                                        settingsApplied++;
+                                    } catch (Exception ignored) {}
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 4. SMS Messages archive save (Android restricts direct content://sms writes to the Default SMS App)
+                if (exportSmsArchive && doc.has("smsMessages")) {
+                    JSONArray msgs = doc.optJSONArray("smsMessages");
+                    if (msgs != null && msgs.length() > 0) {
+                        smsSavedCount = msgs.length();
+                        StringBuilder readable = new StringBuilder();
+                        readable.append("SMB SyncPro SMS Restore Archive\n");
+                        readable.append("Messages: ").append(msgs.length()).append("\n\n");
+                        for (int i = 0; i < msgs.length(); i++) {
+                            JSONObject m = msgs.optJSONObject(i);
+                            if (m == null) continue;
+                            int tp = m.optInt("type", 1);
+                            String dir = tp == 2 ? "SENT" : (tp == 1 ? "INBOX" : "TYPE_" + tp);
+                            readable.append("[").append(dir).append("] ")
+                                    .append(m.optString("address", "Unknown"))
+                                    .append(" (").append(new java.util.Date(m.optLong("date", 0L)).toString()).append(")\n")
+                                    .append(m.optString("body", "")).append("\n\n");
+                        }
+                        byte[] archiveBytes = readable.toString().getBytes(StandardCharsets.UTF_8);
+                        if (Build.VERSION.SDK_INT >= 29) {
+                            ContentValues cv = new ContentValues();
+                            cv.put(MediaStore.MediaColumns.DISPLAY_NAME, "SMS_Messages_Restored.txt");
+                            cv.put(MediaStore.MediaColumns.MIME_TYPE, "text/plain");
+                            cv.put("relative_path", "Download/SMBSyncPro_Restored");
+                            Uri uri = getContentResolver().insert(Uri.parse("content://media/external/downloads"), cv);
+                            if (uri != null) {
+                                try (OutputStream os = getContentResolver().openOutputStream(uri)) {
+                                    if (os != null) os.write(archiveBytes);
+                                }
+                                smsSavedPath = "Download/SMBSyncPro_Restored/SMS_Messages_Restored.txt";
+                            }
+                        } else {
+                            File dlDir = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "SMBSyncPro_Restored");
+                            if (!dlDir.exists()) dlDir.mkdirs();
+                            File outTxt = new File(dlDir, "SMS_Messages_Restored.txt");
+                            try (FileOutputStream fos = new FileOutputStream(outTxt, false)) {
+                                fos.write(archiveBytes);
+                            }
+                            smsSavedPath = outTxt.getAbsolutePath();
+                        }
+                        warnings.put("Android only lets the active Default SMS app inject SMS directly into the Messages database; saved all " + smsSavedCount + " messages as a readable archive in " + (smsSavedPath.isEmpty() ? "Downloads" : smsSavedPath) + ".");
+                    }
+                }
+
+                out.put("success", true);
+                out.put("contactsRestored", contactsRestored);
+                out.put("contactsSkipped", contactsSkipped);
+                out.put("callLogsRestored", callLogsRestored);
+                out.put("callLogsSkipped", callLogsSkipped);
+                out.put("settingsApplied", settingsApplied);
+                out.put("smsSavedCount", smsSavedCount);
+                out.put("smsSavedPath", smsSavedPath);
+                out.put("warnings", warnings);
+            } catch (Exception e) {
+                Log.w(TAG, "restorePhoneSystemSnapshotFromSmb error: " + e.getMessage());
+                try {
+                    out.put("success", false);
+                    out.put("error", e.getMessage() != null ? e.getMessage() : "Snapshot restore failed.");
+                } catch (Exception ignored) {}
+            }
+            return out.toString();
         }
     }
 

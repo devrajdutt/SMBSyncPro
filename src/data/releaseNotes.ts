@@ -22,6 +22,41 @@ export interface ReleaseNoteEntry {
 
 export const RELEASE_NOTES: ReleaseNoteEntry[] = [
   {
+    id: 'v2.5.17',
+    version: '2.5.17',
+    buildNumber: 222,
+    headline: 'Restore from SMB Wizard & Phone System Snapshot Backup',
+    summary:
+      'Added full end-to-end Restore from SMB for files and media alongside real Phone System Snapshot backup and restore (Contacts, SMS, Call Logs, System Settings, and Installed Apps Inventory).',
+    highlights: [
+      'Streaming chunked SMB-to-phone file restore supporting large videos & archives with SHA-256 verification and MediaStore indexing',
+      'Choose Restore to /Download/SMBSyncPro_Restored or original device paths (/DCIM, /Documents) with Skip, Overwrite, or Rename policies',
+      'Real Full Phone Snapshot exports Contacts (.vcf + JSON), SMS, Call Logs, safe System Settings, Installed Apps list, and optional user APKs',
+    ],
+    relatedTab: 'settings',
+    relatedTabLabel: 'Configure Phone Snapshot & Restore',
+    changes: [
+      {
+        category: 'Added',
+        title: 'Interactive Restore from SMB Wizard',
+        detail:
+          'Browse Backup Roots and timestamped Snapshot folders on any SMB drive, preview sizes, restore selected or all files in streaming 64 KB chunks, and register restored photos/videos directly in Android Gallery.',
+      },
+      {
+        category: 'Added',
+        title: 'Phone System Snapshot Backup & Restore',
+        detail:
+          'Full Phone Backup jobs now write Phone_System_Snapshot.json and Contacts.vcf covering Contacts, SMS messages, Call Logs, System Settings, and Installed Apps (with granular toggles and native permission controls in Settings).',
+      },
+      {
+        category: 'Improved',
+        title: 'Accurate Non-Root Android Capability Messaging',
+        detail:
+          'Clearly states Android platform boundaries: third-party private app /data/data directories require root and cannot be read, while SMS direct database writes are restricted by Android to the active Default SMS app.',
+      },
+    ],
+  },
+  {
     id: 'v2.5.16',
     version: '2.5.16',
     buildNumber: 221,

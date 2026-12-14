@@ -138,7 +138,7 @@ export const USER_GUIDE_SECTIONS: GuideSection[] = [
       {
         title: 'Full Backup (Snapshot)',
         detail:
-          'Writes a complete timestamped recovery snapshot folder on the SMB share so historical versions stay isolated.',
+          'Writes a timestamped snapshot directory on the SMB share with your files plus an optional Phone System Snapshot (Contacts, SMS, Call Logs, safe System Settings, and Installed Apps inventory). Non-rooted Android blocks access to third-party apps’ private /data/data sandboxes.',
       },
       {
         title: 'Conflict Resolution Policies',
@@ -263,6 +263,35 @@ export const USER_GUIDE_SECTIONS: GuideSection[] = [
           'If a job reports 0 files to upload, confirm Photos & Videos permissions are granted, check that the selected category matches your files, verify the target subfolder does not already contain matching hashes, and ensure Wi-Fi/Charging toggles or Vault lock status allow execution.',
       },
     ],
+  },
+  {
+    id: 'restore-from-smb',
+    chapter: '09',
+    title: 'Restore from SMB & New Phone Migration',
+    summary:
+      'Pull backed-up files, media, and Phone System Snapshots back down from any SMB share onto this device or a brand-new phone.',
+    audience: 'Recovery & migration',
+    relatedTab: 'dashboard',
+    relatedTabLabel: 'Open Dashboard',
+    steps: [
+      {
+        title: 'Launch Restore from SMB',
+        detail:
+          'Tap Restore from SMB on the Dashboard, Files Explorer, or Settings, pick a configured SMB drive, and scan the share for timestamped Snapshot folders or standard Backup Root directories.',
+      },
+      {
+        title: 'Choose destination & conflict rules for files',
+        detail:
+          'Restore files into your Download/SMBSyncPro_Restored/ folder (safe on all Android versions) or original folders like /DCIM and /Documents (requires All Files Access on Android 11+). Choose Skip, Overwrite, or Rename to handle existing files.',
+      },
+      {
+        title: 'Restore Phone System Snapshot (Contacts, Call Logs, Settings, SMS)',
+        detail:
+          'When Phone_System_Snapshot.json is detected in a container, restore Contacts, Call Logs, and safe System Settings natively into your phone. SMS text history is exported into a readable archive file inside Downloads because Android permits SMS database writes only from the active Default SMS app.',
+      },
+    ],
+    caution:
+      'On unrooted Android devices, third-party apps keep their private logins and databases inside OS-isolated /data/data directories. Reinstall those apps from Play Store or exported .apk installers using the snapshot inventory list.',
   },
 ];
 

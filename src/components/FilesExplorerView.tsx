@@ -19,6 +19,7 @@ import {
   RefreshCw,
   CheckCircle2,
   AlertTriangle,
+  DownloadCloud,
 } from 'lucide-react';
 import { useSync } from '../context/SyncContext';
 import { FileItem, SyncCategory } from '../types/sync';
@@ -28,7 +29,11 @@ import { formatSmbUncPath } from '../utils/smbNative';
 import { paginateItems, formatShortDate } from '../utils/pagination';
 import { RemoveSyncedFilesModal } from './RemoveSyncedFilesModal';
 
-export const FilesExplorerView: React.FC = () => {
+interface FilesExplorerViewProps {
+  onOpenRestore?: () => void;
+}
+
+export const FilesExplorerView: React.FC<FilesExplorerViewProps> = ({ onOpenRestore }) => {
   const {
     localFiles,
     remoteFiles,
@@ -206,30 +211,42 @@ export const FilesExplorerView: React.FC = () => {
           </p>
         </div>
 
-        {/* Tab switch: Phone Local Storage vs SMB Network Storage */}
-        <div className="flex items-center space-x-1 p-1 bg-slate-800 rounded-xl border border-slate-700 self-start sm:self-auto">
-          <button
-            onClick={() => setActiveTab('local')}
-            className={`flex items-center space-x-2 px-3 py-1.5 rounded-lg text-xs font-semibold transition ${
-              activeTab === 'local'
-                ? 'bg-blue-600 text-white shadow-sm'
-                : 'text-slate-400 hover:text-white'
-            }`}
-          >
-            <Smartphone className="w-3.5 h-3.5" />
-            <span>Phone Storage ({activeLocalCount})</span>
-          </button>
-          <button
-            onClick={() => setActiveTab('remote')}
-            className={`flex items-center space-x-2 px-3 py-1.5 rounded-lg text-xs font-semibold transition ${
-              activeTab === 'remote'
-                ? 'bg-blue-600 text-white shadow-sm'
-                : 'text-slate-400 hover:text-white'
-            }`}
-          >
-            <HardDrive className="w-3.5 h-3.5" />
-            <span>SMB Drive ({remoteFiles.length})</span>
-          </button>
+        {/* Tab switch: Phone Local Storage vs SMB Network Storage + Restore */}
+        <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto">
+          {onOpenRestore && (
+            <button
+              type="button"
+              onClick={onOpenRestore}
+              className="min-h-[38px] inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-xl bg-cyan-600 hover:bg-cyan-500 text-white text-xs font-semibold transition shadow-sm"
+            >
+              <DownloadCloud className="w-3.5 h-3.5" />
+              <span>Restore from SMB</span>
+            </button>
+          )}
+          <div className="flex items-center space-x-1 p-1 bg-slate-800 rounded-xl border border-slate-700">
+            <button
+              onClick={() => setActiveTab('local')}
+              className={`flex items-center space-x-2 px-3 py-1.5 rounded-lg text-xs font-semibold transition ${
+                activeTab === 'local'
+                  ? 'bg-blue-600 text-white shadow-sm'
+                  : 'text-slate-400 hover:text-white'
+              }`}
+            >
+              <Smartphone className="w-3.5 h-3.5" />
+              <span>Phone Storage ({activeLocalCount})</span>
+            </button>
+            <button
+              onClick={() => setActiveTab('remote')}
+              className={`flex items-center space-x-2 px-3 py-1.5 rounded-lg text-xs font-semibold transition ${
+                activeTab === 'remote'
+                  ? 'bg-blue-600 text-white shadow-sm'
+                  : 'text-slate-400 hover:text-white'
+              }`}
+            >
+              <HardDrive className="w-3.5 h-3.5" />
+              <span>SMB Drive ({remoteFiles.length})</span>
+            </button>
+          </div>
         </div>
       </div>
 

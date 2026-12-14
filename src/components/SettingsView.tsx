@@ -23,9 +23,11 @@ import {
   FolderSearch,
   Bell,
   ScrollText,
+  Smartphone,
+  DownloadCloud,
 } from 'lucide-react';
 import { useSync } from '../context/SyncContext';
-import { SyncMode, ConflictPolicy, ChecksumAlgorithm } from '../types/sync';
+import { SyncMode, ConflictPolicy, ChecksumAlgorithm, PhoneBackupOptions } from '../types/sync';
 import { ConfigBackupPanel } from './ConfigBackupPanel';
 import { VaultSecurityPanel } from './VaultSecurityPanel';
 import { AppUpdatesPanel } from './AppUpdatesPanel';
@@ -38,14 +40,25 @@ interface SettingsViewProps {
   onOpenGuide?: () => void;
   onOpenReleaseNotes?: () => void;
   onOpenBugReport?: () => void;
+  onOpenRestore?: () => void;
   showGuideShortcut?: boolean;
   onToggleGuideShortcut?: (enabled: boolean) => void;
 }
+
+const DEFAULT_PHONE_BACKUP_OPTIONS: PhoneBackupOptions = {
+  includeContacts: true,
+  includeSms: true,
+  includeCallLogs: true,
+  includeSystemSettings: true,
+  includeAppInventory: true,
+  includeUserApks: false,
+};
 
 export const SettingsView: React.FC<SettingsViewProps> = ({
   onOpenGuide,
   onOpenReleaseNotes,
   onOpenBugReport,
+  onOpenRestore,
   showGuideShortcut = true,
   onToggleGuideShortcut,
 }) => {
@@ -66,7 +79,20 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     requestNotificationPermissionNow,
     openNotificationSettingsNow,
     sendTestNotification,
+    phoneBackupPermissionStatus,
+    requestPhoneBackupPermissionsNow,
+    openWriteSystemSettingsNow,
   } = useSync();
+
+  const phoneBackupOpts = settings.phoneBackupOptions || DEFAULT_PHONE_BACKUP_OPTIONS;
+  const updatePhoneBackupOpt = (patch: Partial<PhoneBackupOptions>) => {
+    updateSettings({
+      phoneBackupOptions: {
+        ...phoneBackupOpts,
+        ...patch,
+      },
+    });
+  };
 
   const [isTestingTailscale, setIsTestingTailscale] = React.useState<'connect' | 'disconnect' | null>(null);
   const [tailscaleActionFeedback, setTailscaleActionFeedback] = React.useState<{
@@ -334,6 +360,170 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
       {/* Encrypted Configuration Export & Import */}
       <ConfigBackupPanel />
+
+      {/* Full Phone Backup Snapshot & Restore from SMB */}
+      <section className="p-6 rounded-2xl bg-slate-800/90 border border-slate-700 shadow-sm space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div>
+            <h3 className="font-bold text-white text-sm flex items-center space-x-2">
+              <Smartphone className="w-4 h-4 text-cyan-400" />
+              <span>Full Phone Snapshot &amp; Restore from SMB</span>
+            </h3>
+            <p className="text-xs text-slate-400 mt-0.5">
+              Include Contacts, SMS, Call Logs, System Preferences, and Installed App Lists in Full Backup runs, or restore files and snapshots to a phone.
+            </p>
+          </div>
+          {onOpenRestore && (
+            <button
+              type="button"
+              onClick={onOpenRestore}
+              className="min-h-[44px] inline-flex items-center space-x-1.5 px-4 py-2 rounded-xl bg-cyan-600 hover:bg-cyan-500 text-white text-xs font-semibold transition shrink-0"
+            >
+              <DownloadCloud className="w-3.5 h-3.5" />
+              <span>Open Restore from SMB</span>
+            </button>
+          )}
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2 text-xs">
+          <button
+            type="button"
+            onClick={() => void requestPhoneBackupPermissionsNow()}
+            className="min-h-[40px] inline-flex items-center space-x-1.5 px-3.5 py-2 rounded-xl bg-slate-900 hover:bg-slate-700 text-slate-200 border border-slate-700 font-semibold transition"
+          >
+            <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
+            <span>Grant Contacts, SMS &amp; Call Log Permissions</span>
+          </button>
+
+          {phoneBackupPermissionStatus.isNative && (
+            <button
+              type="button"
+              onClick={() => openWriteSystemSettingsNow()}
+              className="min-h-[40px] inline-flex items-center space-x-1.5 px-3.5 py-2 rounded-xl bg-slate-900 hover:bg-slate-700 text-slate-200 border border-slate-700 font-semibold transition"
+            >
+              <Settings className="w-3.5 h-3.5 text-cyan-400" />
+              <span>
+                {phoneBackupPermissionStatus.writeSettingsGranted
+                  ? 'Modify System Settings Allowed'
+                  : 'Allow Modify System Settings'}
+              </span>
+            </button>
+          )}
+        </div>
+
+        {phoneBackupPermissionStatus.isNative && (
+          <div className="p-3 rounded-xl bg-slate-900/70 border border-slate-700/70 text-[11px] text-slate-300 flex flex-wrap gap-x-4 gap-y-1">
+            <span>
+              Contacts:{' '}
+              <strong className={phoneBackupPermissionStatus.contactsGranted ? 'text-emerald-400' : 'text-amber-300'}>
+                {phoneBackupPermissionStatus.contactsGranted ? 'Granted' : 'Needed'}
+              </strong>
+            </span>
+            <span>
+              SMS Read:{' '}
+              <strong className={phoneBackupPermissionStatus.smsReadGranted ? 'text-emerald-400' : 'text-amber-300'}>
+                {phoneBackupPermissionStatus.smsReadGranted ? 'Granted' : 'Needed'}
+              </strong>
+            </span>
+            <span>
+              Call Logs:{' '}
+              <strong className={phoneBackupPermissionStatus.callLogGranted ? 'text-emerald-400' : 'text-amber-300'}>
+                {phoneBackupPermissionStatus.callLogGranted ? 'Granted' : 'Needed'}
+              </strong>
+            </span>
+            <span>
+              System Settings:{' '}
+              <strong className={phoneBackupPermissionStatus.writeSettingsGranted ? 'text-emerald-400' : 'text-slate-300'}>
+                {phoneBackupPermissionStatus.writeSettingsGranted ? 'Write Allowed' : 'Read-Only'}
+              </strong>
+            </span>
+          </div>
+        )}
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
+          <label className="flex items-center justify-between p-3 rounded-xl bg-slate-900/60 border border-slate-700/60 cursor-pointer gap-3">
+            <div>
+              <span className="font-semibold text-white block">Contacts (vCard .vcf + JSON)</span>
+              <span className="text-[11px] text-slate-400">Back up and restore phone contacts cleanly across phones.</span>
+            </div>
+            <input
+              type="checkbox"
+              checked={phoneBackupOpts.includeContacts}
+              onChange={(e) => updatePhoneBackupOpt({ includeContacts: e.target.checked })}
+              className="w-4 h-4 rounded text-cyan-500 shrink-0"
+            />
+          </label>
+
+          <label className="flex items-center justify-between p-3 rounded-xl bg-slate-900/60 border border-slate-700/60 cursor-pointer gap-3">
+            <div>
+              <span className="font-semibold text-white block">SMS Messages Archive</span>
+              <span className="text-[11px] text-slate-400">Exports readable text history; restores to Downloads unless default SMS app.</span>
+            </div>
+            <input
+              type="checkbox"
+              checked={phoneBackupOpts.includeSms}
+              onChange={(e) => updatePhoneBackupOpt({ includeSms: e.target.checked })}
+              className="w-4 h-4 rounded text-cyan-500 shrink-0"
+            />
+          </label>
+
+          <label className="flex items-center justify-between p-3 rounded-xl bg-slate-900/60 border border-slate-700/60 cursor-pointer gap-3">
+            <div>
+              <span className="font-semibold text-white block">Call Logs History</span>
+              <span className="text-[11px] text-slate-400">Backs up and restores incoming, outgoing, and missed call records.</span>
+            </div>
+            <input
+              type="checkbox"
+              checked={phoneBackupOpts.includeCallLogs}
+              onChange={(e) => updatePhoneBackupOpt({ includeCallLogs: e.target.checked })}
+              className="w-4 h-4 rounded text-cyan-500 shrink-0"
+            />
+          </label>
+
+          <label className="flex items-center justify-between p-3 rounded-xl bg-slate-900/60 border border-slate-700/60 cursor-pointer gap-3">
+            <div>
+              <span className="font-semibold text-white block">Android System Settings</span>
+              <span className="text-[11px] text-slate-400">Saves safe Settings.System keys (brightness, timeouts, sound/vibration).</span>
+            </div>
+            <input
+              type="checkbox"
+              checked={phoneBackupOpts.includeSystemSettings}
+              onChange={(e) => updatePhoneBackupOpt({ includeSystemSettings: e.target.checked })}
+              className="w-4 h-4 rounded text-cyan-500 shrink-0"
+            />
+          </label>
+
+          <label className="flex items-center justify-between p-3 rounded-xl bg-slate-900/60 border border-slate-700/60 cursor-pointer gap-3">
+            <div>
+              <span className="font-semibold text-white block">Installed Apps List (Inventory)</span>
+              <span className="text-[11px] text-slate-400">Records package names, app labels, and versions in the snapshot manifest.</span>
+            </div>
+            <input
+              type="checkbox"
+              checked={phoneBackupOpts.includeAppInventory}
+              onChange={(e) => updatePhoneBackupOpt({ includeAppInventory: e.target.checked })}
+              className="w-4 h-4 rounded text-cyan-500 shrink-0"
+            />
+          </label>
+
+          <label className="flex items-center justify-between p-3 rounded-xl bg-slate-900/60 border border-slate-700/60 cursor-pointer gap-3">
+            <div>
+              <span className="font-semibold text-white block">Include User App APK Installers</span>
+              <span className="text-[11px] text-slate-400">Exports base .apk installers for side-loading (can add several GB on SMB).</span>
+            </div>
+            <input
+              type="checkbox"
+              checked={Boolean(phoneBackupOpts.includeUserApks)}
+              onChange={(e) => updatePhoneBackupOpt({ includeUserApks: e.target.checked })}
+              className="w-4 h-4 rounded text-cyan-500 shrink-0"
+            />
+          </label>
+        </div>
+
+        <p className="text-[11px] text-slate-400 leading-relaxed bg-slate-900/50 border border-slate-700/60 rounded-xl p-3">
+          <strong className="text-slate-200">Android Platform Scope Note:</strong> Standard non-rooted Android isolates each installed app&apos;s private internal sandbox (<span className="font-mono text-slate-300">/data/data/&lt;package&gt;</span>), so SMB SyncPro cannot read or restore logins or databases owned by third-party apps. Photos, documents, Contacts, SMS, Call Logs, safe System Settings, and app inventories/APKs are backed up directly and honestly.
+        </p>
+      </section>
 
       {/* Sync Mode Selection Section */}
       <div className="p-6 rounded-2xl bg-slate-800/90 border border-slate-700 shadow-sm space-y-4">

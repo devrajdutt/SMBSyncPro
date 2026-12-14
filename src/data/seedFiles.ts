@@ -432,6 +432,14 @@ export const DEFAULT_SETTINGS: SyncSettings = {
   includeDownloadMediaInPhotos: false,
   includeDownloadsInFullSync: false,
   logSkippedFiles: false,
+  phoneBackupOptions: {
+    includeContacts: true,
+    includeSms: true,
+    includeCallLogs: true,
+    includeSystemSettings: true,
+    includeAppInventory: true,
+    includeUserApks: false,
+  },
 };
 
 export const INITIAL_SEED_LOGS = [
@@ -555,7 +563,7 @@ export const INITIAL_SYNC_JOBS: import('../types/sync').SyncJob[] = [
   {
     id: 'job_full_weekly',
     name: 'Weekly Full System Recovery Snapshot',
-    description: 'Creates a timestamped snapshot of app data, contacts, SMS archives, and system state.',
+    description: 'Creates a timestamped snapshot of photos, documents, contacts, SMS, call logs, system settings, and installed apps list.',
     enabled: true,
     category: 'backup',
     mode: 'full_backup',

@@ -16,6 +16,13 @@ import {
   PersistentStorageInfo,
   SyncOutcomeSummary,
   ScanDiagnostics,
+  PhoneBackupPermissionStatus,
+  PhoneSystemSnapshotSummary,
+  PhoneSystemSnapshotRestoreResult,
+  RestoreTargetMode,
+  RestoreConflictPolicy,
+  RestoreSessionProgress,
+  RestoreOutcomeSummary,
 } from '../types/sync';
 import {
   INITIAL_SMB_DRIVES,
@@ -127,7 +134,19 @@ import {
   openNativeNotificationSettings,
   postNativeSyncNotification,
   invokeAndroidAsync,
+  NativeSmbRemoteEntry,
+  getPhoneBackupPermissionStatusNative,
+  requestPhoneBackupPermissionsNative,
+  openWriteSystemSettingsNative,
+  exportPhoneSystemSnapshotNative,
+  readRemoteTextFileNative,
+  restoreSmbFileToPhoneNative,
+  restorePhoneSystemSnapshotNative,
 } from '../utils/smbNative';
+import {
+  RestoreCandidateItem,
+  parsePhoneSystemSnapshotText,
+} from '../utils/restorePlanner';
 import {
   TailscaleConnectionOutcome,
   TailscalePolicy,
@@ -342,6 +361,37 @@ interface SyncContextType {
   updateInstallFeedback: { type: 'info' | 'success' | 'error'; message: string } | null;
   checkForAppUpdates: (override?: { source?: UpdateSource; target?: string }) => Promise<UpdateCheckResult>;
   installLatestAppUpdate: () => void;
+
+  // Phone System Backup & Restore from SMB
+  phoneBackupPermissionStatus: PhoneBackupPermissionStatus;
+  refreshPhoneBackupPermissionStatus: () => PhoneBackupPermissionStatus;
+  requestPhoneBackupPermissionsNow: () => boolean;
+  openWriteSystemSettingsNow: () => boolean;
+  restoreProgress: RestoreSessionProgress;
+  scanDriveForRestore: (driveId?: string) => Promise<{
+    success: boolean;
+    entries: NativeSmbRemoteEntry[];
+    error?: string;
+  }>;
+  inspectRemoteSnapshot: (
+    driveId: string,
+    snapshotSharePath: string
+  ) => Promise<{ success: boolean; summary?: PhoneSystemSnapshotSummary; error?: string }>;
+  restoreFilesFromSmb: (params: {
+    driveId: string;
+    items: RestoreCandidateItem[];
+    conflictPolicy: RestoreConflictPolicy;
+    targetMode: RestoreTargetMode;
+  }) => Promise<RestoreOutcomeSummary>;
+  cancelRestore: () => void;
+  restoreSystemSnapshot: (params: {
+    driveId: string;
+    snapshotSharePath: string;
+    restoreContacts: boolean;
+    restoreCallLogs: boolean;
+    restoreSystemSettings: boolean;
+    exportSmsArchive: boolean;
+  }) => Promise<PhoneSystemSnapshotRestoreResult>;
 }
 
 const SyncContext = createContext<SyncContextType | null>(null);
@@ -519,6 +569,19 @@ export const SyncProvider: React.FC<{ children: React.ReactNode }> = ({ children
     getNativeNotificationStatus()
   );
   const lastSkipNotificationRef = useRef<Record<string, number>>({});
+  const [phoneBackupPermissionStatus, setPhoneBackupPermissionStatus] =
+    useState<PhoneBackupPermissionStatus>(() => getPhoneBackupPermissionStatusNative());
+  const [restoreProgress, setRestoreProgress] = useState<RestoreSessionProgress>({
+    status: 'idle',
+    totalFiles: 0,
+    processedFiles: 0,
+    restoredFiles: 0,
+    skippedFiles: 0,
+    failedFiles: 0,
+    totalBytes: 0,
+    restoredBytes: 0,
+  });
+  const restoreCancelRef = useRef<boolean>(false);
 
   // Credential Vault state (master key & decrypted passwords remain strictly in volatile RAM)
   const [vaultMeta, setVaultMeta] = useState<CredentialVaultMetadata | null>(() => {
@@ -2717,13 +2780,347 @@ export const SyncProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
   };
 
+  const refreshPhoneBackupPermissionStatus = (): PhoneBackupPermissionStatus => {
+    const next = getPhoneBackupPermissionStatusNative();
+    setPhoneBackupPermissionStatus(next);
+    return next;
+  };
+
+  const requestPhoneBackupPermissionsNow = (): boolean => {
+    const ok = requestPhoneBackupPermissionsNative();
+    setTimeout(() => refreshPhoneBackupPermissionStatus(), 650);
+    setTimeout(() => refreshPhoneBackupPermissionStatus(), 2000);
+    return ok;
+  };
+
+  const openWriteSystemSettingsNow = (): boolean => {
+    const ok = openWriteSystemSettingsNative();
+    setTimeout(() => refreshPhoneBackupPermissionStatus(), 1500);
+    return ok;
+  };
+
+  const cancelRestore = () => {
+    restoreCancelRef.current = true;
+  };
+
+  const scanDriveForRestore = async (
+    driveId?: string
+  ): Promise<{ success: boolean; entries: NativeSmbRemoteEntry[]; error?: string }> => {
+    const targetDrive = (driveId ? smbDrives.find(d => d.id === driveId) : null) || activeDrive;
+    if (!targetDrive) {
+      return { success: false, entries: [], error: 'No SMB drive configured. Add an SMB drive first.' };
+    }
+    if (!isRealSmbBridgeAvailable()) {
+      const demoEntries: NativeSmbRemoteEntry[] = remoteFilesRef.current
+        .filter(rf => !rf.smbDriveId || rf.smbDriveId === targetDrive.id)
+        .map(rf => ({
+          name: rf.name,
+          path: (rf.smbFullPath || buildShareRelativePath(targetDrive.folderPath, rf.path)).replace(/^\/+/, ''),
+          smbPath: (rf.smbFullPath || buildShareRelativePath(targetDrive.folderPath, rf.path)).replace(/\//g, '\\'),
+          size: rf.size,
+          modifiedAt: rf.modifiedAt,
+          isDirectory: false,
+        }));
+      return { success: true, entries: demoEntries };
+    }
+    const pwCheck = resolveDriveAccessPassword(targetDrive);
+    if (!pwCheck.ok) {
+      return { success: false, entries: [], error: pwCheck.error };
+    }
+    const res = await listNativeSmbDirectory(targetDrive, pwCheck.password, targetDrive.folderPath, 8);
+    if (!res.success) {
+      return { success: false, entries: [], error: res.error || 'Failed to list files from SMB drive.' };
+    }
+    return { success: true, entries: res.files };
+  };
+
+  const inspectRemoteSnapshot = async (
+    driveId: string,
+    snapshotSharePath: string
+  ): Promise<{ success: boolean; summary?: PhoneSystemSnapshotSummary; error?: string }> => {
+    const targetDrive = smbDrives.find(d => d.id === driveId) || activeDrive;
+    if (!targetDrive) {
+      return { success: false, error: 'Target SMB drive not found.' };
+    }
+    if (!isRealSmbBridgeAvailable()) {
+      return {
+        success: false,
+        error: 'Reading real Phone_System_Snapshot.json files from SMB requires the installed Android APK.',
+      };
+    }
+    const pwCheck = resolveDriveAccessPassword(targetDrive);
+    if (!pwCheck.ok) {
+      return { success: false, error: pwCheck.error };
+    }
+    const readRes = await readRemoteTextFileNative(targetDrive, pwCheck.password, snapshotSharePath);
+    if (!readRes.success || !readRes.text) {
+      return { success: false, error: readRes.error || 'Could not read Phone_System_Snapshot.json.' };
+    }
+    const summary = parsePhoneSystemSnapshotText(readRes.text);
+    if (!summary) {
+      return { success: false, error: 'Snapshot file is not valid Phone_System_Snapshot JSON.' };
+    }
+    return { success: true, summary };
+  };
+
+  const restoreFilesFromSmb = async (params: {
+    driveId: string;
+    items: RestoreCandidateItem[];
+    conflictPolicy: RestoreConflictPolicy;
+    targetMode: RestoreTargetMode;
+  }): Promise<RestoreOutcomeSummary> => {
+    const targetDrive = smbDrives.find(d => d.id === params.driveId) || activeDrive;
+    if (!targetDrive) {
+      return {
+        status: 'failed',
+        restoredCount: 0,
+        skippedCount: 0,
+        failedCount: params.items.length,
+        restoredBytes: 0,
+        errors: ['No SMB drive selected for restore.'],
+      };
+    }
+    if (!isRealSmbBridgeAvailable()) {
+      return {
+        status: 'failed',
+        restoredCount: 0,
+        skippedCount: 0,
+        failedCount: params.items.length,
+        restoredBytes: 0,
+        errors: ['Restoring real files directly to phone storage requires the installed Android APK.'],
+      };
+    }
+    const pwCheck = resolveDriveAccessPassword(targetDrive);
+    if (!pwCheck.ok) {
+      return {
+        status: 'failed',
+        restoredCount: 0,
+        skippedCount: 0,
+        failedCount: params.items.length,
+        restoredBytes: 0,
+        errors: [pwCheck.error],
+      };
+    }
+
+    restoreCancelRef.current = false;
+    const totalBytes = params.items.reduce((sum, item) => sum + item.size, 0);
+    setRestoreProgress({
+      status: 'running',
+      totalFiles: params.items.length,
+      processedFiles: 0,
+      restoredFiles: 0,
+      skippedFiles: 0,
+      failedFiles: 0,
+      totalBytes,
+      restoredBytes: 0,
+      currentFile: params.items[0]?.name,
+    });
+
+    let restoredCount = 0;
+    let skippedCount = 0;
+    let failedCount = 0;
+    let restoredBytes = 0;
+    let needsAllFilesAccess = false;
+    const errors: string[] = [];
+    const newLogs: SyncLogEntry[] = [];
+    const restoreSessionId = `restore_${Date.now()}`;
+
+    for (let i = 0; i < params.items.length; i++) {
+      if (restoreCancelRef.current) break;
+      const item = params.items[i];
+      setRestoreProgress(prev => ({
+        ...prev,
+        processedFiles: i,
+        currentFile: `${item.name} -> /${item.targetPhoneRelPath}`,
+      }));
+
+      const res = await restoreSmbFileToPhoneNative(
+        targetDrive,
+        pwCheck.password,
+        item.shareRelPath,
+        item.targetPhoneRelPath,
+        params.conflictPolicy
+      );
+
+      if (res.success) {
+        if (res.action === 'skipped') {
+          skippedCount++;
+        } else {
+          restoredCount++;
+          restoredBytes += res.size || item.size;
+        }
+        newLogs.unshift({
+          id: `log_restore_${Date.now()}_${i}`,
+          sessionId: restoreSessionId,
+          timestamp: Date.now(),
+          fileId: item.id,
+          fileName: item.name,
+          filePath: `/${item.targetPhoneRelPath}`,
+          fileSize: res.size || item.size,
+          action: res.action === 'skipped' ? 'skipped' : 'transferred',
+          sourceChecksum: res.checksum || 'SMB_STREAM',
+          destinationChecksum: res.checksum || 'SMB_STREAM',
+          checksumVerified: Boolean(res.verified),
+          retries: 0,
+          durationMs: 120,
+          status: 'success',
+          reason:
+            res.action === 'skipped'
+              ? 'Restore skipped: matching file already exists on phone.'
+              : `Restored from SMB to ${res.localPath || '/' + item.targetPhoneRelPath}`,
+          jobName: 'Restore from SMB',
+        });
+      } else {
+        failedCount++;
+        if (res.needsAllFilesAccess) needsAllFilesAccess = true;
+        const msg = res.error || `Failed restoring ${item.name}`;
+        if (errors.length < 15) errors.push(`${item.name}: ${msg}`);
+        newLogs.unshift({
+          id: `log_restore_err_${Date.now()}_${i}`,
+          sessionId: restoreSessionId,
+          timestamp: Date.now(),
+          fileId: item.id,
+          fileName: item.name,
+          filePath: `/${item.targetPhoneRelPath}`,
+          fileSize: item.size,
+          action: 'failed',
+          sourceChecksum: 'SMB',
+          destinationChecksum: 'FAILED',
+          checksumVerified: false,
+          retries: 0,
+          durationMs: 50,
+          status: 'error',
+          errorMessage: msg,
+          jobName: 'Restore from SMB',
+        });
+      }
+
+      setRestoreProgress({
+        status: 'running',
+        totalFiles: params.items.length,
+        processedFiles: i + 1,
+        restoredFiles: restoredCount,
+        skippedFiles: skippedCount,
+        failedFiles: failedCount,
+        totalBytes,
+        restoredBytes,
+        currentFile: item.name,
+      });
+    }
+
+    if (newLogs.length > 0) {
+      setAllLogs(prev => [...newLogs, ...prev].slice(0, 3000));
+    }
+
+    const finalStatus: RestoreOutcomeSummary['status'] = restoreCancelRef.current
+      ? 'cancelled'
+      : failedCount > 0 && restoredCount === 0 && skippedCount === 0
+      ? 'failed'
+      : 'completed';
+
+    setRestoreProgress({
+      status: finalStatus,
+      totalFiles: params.items.length,
+      processedFiles: params.items.length,
+      restoredFiles: restoredCount,
+      skippedFiles: skippedCount,
+      failedFiles: failedCount,
+      totalBytes,
+      restoredBytes,
+      currentFile: undefined,
+      errorSummary: errors[0],
+    });
+
+    if (restoredCount > 0 && isRealSmbBridgeAvailable()) {
+      void refreshNativeDeviceCatalog('all');
+    }
+
+    return {
+      status: finalStatus,
+      restoredCount,
+      skippedCount,
+      failedCount,
+      restoredBytes,
+      needsAllFilesAccess,
+      errors,
+    };
+  };
+
+  const restoreSystemSnapshot = async (params: {
+    driveId: string;
+    snapshotSharePath: string;
+    restoreContacts: boolean;
+    restoreCallLogs: boolean;
+    restoreSystemSettings: boolean;
+    exportSmsArchive: boolean;
+  }): Promise<PhoneSystemSnapshotRestoreResult> => {
+    const targetDrive = smbDrives.find(d => d.id === params.driveId) || activeDrive;
+    if (!targetDrive) {
+      return {
+        success: false,
+        contactsRestored: 0,
+        contactsSkipped: 0,
+        callLogsRestored: 0,
+        callLogsSkipped: 0,
+        settingsApplied: 0,
+        smsSavedCount: 0,
+        warnings: [],
+        error: 'Target SMB drive not found.',
+      };
+    }
+    const pwCheck = resolveDriveAccessPassword(targetDrive);
+    if (!pwCheck.ok) {
+      return {
+        success: false,
+        contactsRestored: 0,
+        contactsSkipped: 0,
+        callLogsRestored: 0,
+        callLogsSkipped: 0,
+        settingsApplied: 0,
+        smsSavedCount: 0,
+        warnings: [],
+        error: pwCheck.error,
+      };
+    }
+    const res = await restorePhoneSystemSnapshotNative(targetDrive, pwCheck.password, params.snapshotSharePath, {
+      restoreContacts: params.restoreContacts,
+      restoreCallLogs: params.restoreCallLogs,
+      restoreSystemSettings: params.restoreSystemSettings,
+      exportSmsArchive: params.exportSmsArchive,
+    });
+    if (res.success) {
+      const snapshotLog: SyncLogEntry = {
+        id: `log_snap_restore_${Date.now()}`,
+        sessionId: `restore_snap_${Date.now()}`,
+        timestamp: Date.now(),
+        fileId: 'phone_system_snapshot',
+        fileName: 'Phone_System_Snapshot.json',
+        filePath: params.snapshotSharePath,
+        fileSize: 0,
+        action: 'transferred',
+        sourceChecksum: 'SNAPSHOT',
+        destinationChecksum: 'APPLIED',
+        checksumVerified: true,
+        retries: 0,
+        durationMs: 250,
+        status: res.warnings.length > 0 ? 'warning' : 'success',
+        reason: `Restored ${res.contactsRestored} contacts, ${res.callLogsRestored} call logs, ${res.settingsApplied} system prefs${res.smsSavedCount > 0 ? `, saved ${res.smsSavedCount} SMS archive` : ''}.`,
+        jobName: 'Restore Phone Snapshot',
+      };
+      setAllLogs(prev => [snapshotLog, ...prev].slice(0, 3000));
+    }
+    return res;
+  };
+
   useEffect(() => {
     refreshTailscaleStatus();
     refreshNotificationStatus();
+    refreshPhoneBackupPermissionStatus();
     const handleFocusOrVisible = () => {
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       refreshTailscaleStatus();
       refreshNotificationStatus();
+      refreshPhoneBackupPermissionStatus();
     };
     window.addEventListener('focus', handleFocusOrVisible);
     document.addEventListener('visibilitychange', handleFocusOrVisible);
@@ -4175,6 +4572,84 @@ export const SyncProvider: React.FC<{ children: React.ReactNode }> = ({ children
       });
     }
 
+    // Full Phone Backup System Snapshot (Contacts, SMS, Call Logs, System Preferences, Installed Apps)
+    if ((mode === 'full_backup' || category === 'backup') && nativeSmb && !cancelRef.current) {
+      setActiveSession(prev => prev ? {
+        ...prev,
+        currentFile: 'Backing up Contacts, SMS, Call Logs & System Settings snapshot...',
+        currentFileProgress: 80,
+        currentFileChecksumStatus: 'transferring',
+      } : null);
+
+      const snapshotDirRel = mode === 'full_backup' ? `/${backupFolderName}` : '/';
+      const snapshotOpts = settingsRef.current.phoneBackupOptions || DEFAULT_SETTINGS.phoneBackupOptions!;
+      const snapRes = await exportPhoneSystemSnapshotNative(
+        targetDrive,
+        pwCheck.password,
+        snapshotDirRel,
+        snapshotOpts
+      );
+
+      if (snapRes.success && snapRes.snapshotPath) {
+        const counts = snapRes.counts;
+        const summaryParts: string[] = [];
+        if (counts) {
+          summaryParts.push(`${counts.contacts} contacts`);
+          summaryParts.push(`${counts.smsMessages} SMS`);
+          summaryParts.push(`${counts.callLogs} call logs`);
+          summaryParts.push(`${counts.systemSettingsKeys} system prefs`);
+          summaryParts.push(`${counts.installedApps} apps`);
+        }
+        if ((snapRes.apksExported || 0) > 0) {
+          summaryParts.push(`${snapRes.apksExported} APKs`);
+        }
+        const snapBytes = (snapRes.snapshotBytes || 0) + (snapRes.vcfBytes || 0);
+        uploadedCount++;
+        transferredBytesAccumulator += snapBytes;
+        const snapLog: SyncLogEntry = {
+          id: `log_sys_snapshot_${Date.now()}`,
+          sessionId,
+          timestamp: Date.now(),
+          fileId: `sys_snapshot_${sessionId}`,
+          fileName: 'Phone_System_Snapshot.json',
+          filePath: formatSmbUncPath(targetDrive, snapRes.snapshotPath),
+          fileSize: snapBytes,
+          action: 'transferred',
+          sourceChecksum: snapRes.snapshotSha256 || 'SHA256',
+          destinationChecksum: snapRes.snapshotSha256 || 'SHA256',
+          checksumVerified: true,
+          retries: 0,
+          durationMs: 420,
+          status: 'success',
+          reason: `Phone snapshot verified on SMB (${summaryParts.join(', ') || 'exported'}).`,
+          jobName: effectiveJobName,
+          folderGroup: 'System Snapshot',
+        };
+        sessionLogs.unshift(snapLog);
+      } else if (snapRes.error) {
+        const snapErrLog: SyncLogEntry = {
+          id: `log_sys_snapshot_err_${Date.now()}`,
+          sessionId,
+          timestamp: Date.now(),
+          fileId: `sys_snapshot_err_${sessionId}`,
+          fileName: 'Phone_System_Snapshot.json',
+          filePath: formatSmbUncPath(targetDrive, `${snapshotDirRel}/System_Snapshot/Phone_System_Snapshot.json`),
+          fileSize: 0,
+          action: 'failed',
+          sourceChecksum: 'N/A',
+          destinationChecksum: 'FAILED',
+          checksumVerified: false,
+          retries: 0,
+          durationMs: 50,
+          status: 'warning',
+          errorMessage: `Phone system snapshot warning: ${snapRes.error}`,
+          jobName: effectiveJobName,
+          folderGroup: 'System Snapshot',
+        };
+        sessionLogs.unshift(snapErrLog);
+      }
+    }
+
     const verifiedCount = uploadedCount + skippedCount + deletedCount;
     const finalStatus: 'completed' | 'failed' | 'cancelled' = cancelRef.current
       ? 'cancelled'
@@ -5048,6 +5523,16 @@ export const SyncProvider: React.FC<{ children: React.ReactNode }> = ({ children
         updateInstallFeedback,
         checkForAppUpdates,
         installLatestAppUpdate,
+        phoneBackupPermissionStatus,
+        refreshPhoneBackupPermissionStatus,
+        requestPhoneBackupPermissionsNow,
+        openWriteSystemSettingsNow,
+        restoreProgress,
+        scanDriveForRestore,
+        inspectRemoteSnapshot,
+        restoreFilesFromSmb,
+        cancelRestore,
+        restoreSystemSnapshot,
       }}
     >
       {children}
