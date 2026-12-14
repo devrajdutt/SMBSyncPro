@@ -1,0 +1,8 @@
+{
+  "name": "SMB SyncPro - Phone to Network Drive Backup",
+  "description": "Seamlessly sync and backup photos, documents, and full phone storage to Windows SMB network drives with background auto-sync, conflict resolution, and strict SHA-256 checksum verification.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

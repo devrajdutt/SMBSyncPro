@@ -1,0 +1,27 @@
+{
+  "id": "/",
+  "name": "SMB SyncPro - Phone to Network Drive Backup",
+  "short_name": "SMBSyncPro",
+  "description": "Sync and backup photos, documents, and full phone storage to Windows SMB network drives with background auto-sync and SHA-256 integrity.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#020617",
+  "theme_color": "#0f172a",
+  "icons": [
+    {
+      "src": "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 192 192' fill='none'%3E%3Crect width='192' height='192' rx='36' fill='%232563eb'/%3E%3Cpath d='M96 48v24M96 120v24M48 96h24M120 96h24' stroke='white' stroke-width='12' stroke-linecap='round'/%3E%3Ccircle cx='96' cy='96' r='28' stroke='white' stroke-width='10'/%3E%3C/svg%3E",
+      "sizes": "192x192",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    },
+    {
+      "src": "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 512 512' fill='none'%3E%3Crect width='512' height='512' rx='96' fill='%232563eb'/%3E%3Cpath d='M256 128v64M256 320v64M128 256h64M320 256h64' stroke='white' stroke-width='32' stroke-linecap='round'/%3E%3Ccircle cx='256' cy='256' r='76' stroke='white' stroke-width='28'/%3E%3C/svg%3E",
+      "sizes": "512x512",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ],
+  "categories": ["utilities", "productivity"]
+}
