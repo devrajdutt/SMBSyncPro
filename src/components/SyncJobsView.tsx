@@ -52,6 +52,10 @@ export const SyncJobsView: React.FC = () => {
     isVaultUnlocked,
     vaultMeta,
     settings,
+    backgroundDaemonActive,
+    backgroundSchedulerStatus,
+    openBatteryOptimizationSettingsNow,
+    openExactAlarmSettingsNow,
   } = useSync();
 
   const [isModalOpen, setIsModalOpen] = useState<boolean>(false);
@@ -275,6 +279,47 @@ export const SyncJobsView: React.FC = () => {
         </div>
       )}
 
+      {backgroundSchedulerStatus.isNative &&
+        (!backgroundSchedulerStatus.ignoringBatteryOptimizations ||
+          !backgroundSchedulerStatus.canScheduleExactAlarms) &&
+        activeJobsCount > 0 && (
+          <div className="p-3.5 rounded-xl bg-amber-950/40 border border-amber-500/40 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-amber-200">
+            <div className="flex items-start space-x-2.5">
+              <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+              <div>
+                <p className="font-semibold text-amber-100">
+                  Android background power settings needed for closed-app &amp; overnight syncs
+                </p>
+                <p className="text-amber-200/80 mt-0.5">
+                  {!backgroundSchedulerStatus.ignoringBatteryOptimizations
+                    ? 'Android / Samsung battery optimization can sleep scheduled alarms when the app is swiped closed. Allow Unrestricted battery for reliable headless runs.'
+                    : 'Allow Exact Alarms so scheduled jobs wake Android at your exact configured time.'}
+                </p>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {!backgroundSchedulerStatus.ignoringBatteryOptimizations && (
+                <button
+                  type="button"
+                  onClick={() => openBatteryOptimizationSettingsNow()}
+                  className="px-3.5 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold text-xs whitespace-nowrap"
+                >
+                  Allow Unrestricted Battery
+                </button>
+              )}
+              {!backgroundSchedulerStatus.canScheduleExactAlarms && (
+                <button
+                  type="button"
+                  onClick={() => openExactAlarmSettingsNow()}
+                  className="px-3.5 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-amber-200 border border-amber-500/40 font-semibold text-xs whitespace-nowrap"
+                >
+                  Allow Exact Alarms
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
       {/* Metrics Row */}
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 text-xs">
         <div className="p-4 rounded-xl bg-slate-800/80 border border-slate-700/80">
@@ -300,10 +345,42 @@ export const SyncJobsView: React.FC = () => {
 
         <div className="p-4 rounded-xl bg-slate-800/80 border border-slate-700/80">
           <span className="text-slate-400 block mb-1">Background Execution Daemon</span>
-          <div className="flex items-center space-x-1.5 text-emerald-400 font-semibold">
-            <CheckCircle2 className="w-4 h-4" />
-            <span>Active &bull; Evaluates schedules automatically</span>
-          </div>
+          {!backgroundDaemonActive || !settings.backgroundSyncEnabled ? (
+            <div className="flex items-center space-x-1.5 text-amber-400 font-semibold">
+              <Pause className="w-4 h-4 shrink-0" />
+              <span>Paused in Settings</span>
+            </div>
+          ) : backgroundSchedulerStatus.isNative ? (
+            <div className="space-y-1">
+              <div className="flex items-center space-x-1.5 text-emerald-400 font-semibold">
+                <CheckCircle2 className="w-4 h-4 shrink-0" />
+                <span>
+                  {backgroundSchedulerStatus.alarmScheduled && backgroundSchedulerStatus.nextAlarmAt > 0
+                    ? `Android Alarm: ${new Date(backgroundSchedulerStatus.nextAlarmAt).toLocaleTimeString([], {
+                        hour: '2-digit',
+                        minute: '2-digit',
+                      })}`
+                    : backgroundSchedulerStatus.jobSchedulerActive
+                    ? 'Android JobScheduler Armed'
+                    : 'Waiting for enabled job'}
+                </span>
+              </div>
+              {backgroundSchedulerStatus.lastNativeRunAt > 0 && (
+                <p className="text-[11px] text-slate-400 truncate">
+                  Last headless run ({backgroundSchedulerStatus.lastNativeRunStatus || 'done'}):{' '}
+                  {new Date(backgroundSchedulerStatus.lastNativeRunAt).toLocaleTimeString([], {
+                    hour: '2-digit',
+                    minute: '2-digit',
+                  })}
+                </p>
+              )}
+            </div>
+          ) : (
+            <div className="flex items-center space-x-1.5 text-emerald-400 font-semibold">
+              <CheckCircle2 className="w-4 h-4 shrink-0" />
+              <span>Web Preview Loop Active</span>
+            </div>
+          )}
         </div>
       </div>
 

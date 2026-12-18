@@ -1823,4 +1823,105 @@ export async function restorePhoneSystemSnapshotNative(
   }
 }
 
+export interface NativeBackgroundSchedulerStatus {
+  isNative: boolean;
+  alarmScheduled: boolean;
+  nextAlarmAt: number;
+  nextJobName: string;
+  usingExactAlarm: boolean;
+  canScheduleExactAlarms: boolean;
+  ignoringBatteryOptimizations: boolean;
+  jobSchedulerActive: boolean;
+  lastNativeRunAt: number;
+  lastNativeRunStatus: string;
+  lastNativeRunSummary: string;
+}
 
+export function getNativeBackgroundSchedulerStatus(): NativeBackgroundSchedulerStatus {
+  const bridge = getBridge();
+  if (
+    bridge &&
+    bridge.isNativeAndroid?.() &&
+    typeof bridge.getBackgroundSchedulerStatus === 'function'
+  ) {
+    try {
+      const parsed = JSON.parse(bridge.getBackgroundSchedulerStatus() || '{}');
+      return {
+        isNative: true,
+        alarmScheduled: Boolean(parsed.alarmScheduled),
+        nextAlarmAt: Number(parsed.nextAlarmAt) || 0,
+        nextJobName: typeof parsed.nextJobName === 'string' ? parsed.nextJobName : '',
+        usingExactAlarm: Boolean(parsed.usingExactAlarm),
+        canScheduleExactAlarms: parsed.canScheduleExactAlarms !== false,
+        ignoringBatteryOptimizations: Boolean(parsed.ignoringBatteryOptimizations),
+        jobSchedulerActive: Boolean(parsed.jobSchedulerActive),
+        lastNativeRunAt: Number(parsed.lastNativeRunAt) || 0,
+        lastNativeRunStatus: typeof parsed.lastNativeRunStatus === 'string' ? parsed.lastNativeRunStatus : '',
+        lastNativeRunSummary: typeof parsed.lastNativeRunSummary === 'string' ? parsed.lastNativeRunSummary : '',
+      };
+    } catch {
+      // Fallback below
+    }
+  }
+  return {
+    isNative: false,
+    alarmScheduled: false,
+    nextAlarmAt: 0,
+    nextJobName: '',
+    usingExactAlarm: false,
+    canScheduleExactAlarms: true,
+    ignoringBatteryOptimizations: true,
+    jobSchedulerActive: false,
+    lastNativeRunAt: 0,
+    lastNativeRunStatus: '',
+    lastNativeRunSummary: '',
+  };
+}
+
+export function rescheduleNativeBackgroundSync(): NativeBackgroundSchedulerStatus {
+  const bridge = getBridge();
+  if (
+    bridge &&
+    bridge.isNativeAndroid?.() &&
+    typeof bridge.rescheduleBackgroundSync === 'function'
+  ) {
+    try {
+      bridge.rescheduleBackgroundSync();
+    } catch {
+      // Ignore
+    }
+  }
+  return getNativeBackgroundSchedulerStatus();
+}
+
+export function openNativeBatteryOptimizationSettings(): boolean {
+  const bridge = getBridge();
+  if (
+    bridge &&
+    bridge.isNativeAndroid?.() &&
+    typeof bridge.openBatteryOptimizationSettings === 'function'
+  ) {
+    try {
+      return Boolean(bridge.openBatteryOptimizationSettings());
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+export function openNativeExactAlarmSettings(): boolean {
+  const bridge = getBridge();
+  if (
+    bridge &&
+    bridge.isNativeAndroid?.() &&
+    typeof bridge.openExactAlarmSettings === 'function'
+  ) {
+    try {
+      return Boolean(bridge.openExactAlarmSettings());
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}

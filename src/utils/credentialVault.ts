@@ -433,6 +433,17 @@ export function sanitizeVaultMetaForBackup(
   return cleaned;
 }
 
+export function sanitizeVaultMetaForLocalDevice(
+  meta: CredentialVaultMetadata | null
+): CredentialVaultMetadata | undefined {
+  if (!meta) return undefined;
+  const cleaned = {
+    ...(meta as CredentialVaultMetadata & { biometricSlot?: unknown }),
+  };
+  delete cleaned.biometricSlot;
+  return cleaned;
+}
+
 export interface AndroidKeystoreStatus {
   available: boolean;
   supported: boolean;

@@ -74,7 +74,9 @@ import {
 import {
   buildPersistentSnapshot,
   loadNativePersistentSnapshot,
+  PersistentAppSnapshot,
   queryPersistentStorageInfo,
+  reconcileBackgroundRunSnapshot,
   requestAndroidPersistentStoragePermission,
   saveNativePersistentSnapshot,
   saveNativePersistentSnapshotAsync,
@@ -142,6 +144,11 @@ import {
   readRemoteTextFileNative,
   restoreSmbFileToPhoneNative,
   restorePhoneSystemSnapshotNative,
+  NativeBackgroundSchedulerStatus,
+  getNativeBackgroundSchedulerStatus,
+  rescheduleNativeBackgroundSync,
+  openNativeBatteryOptimizationSettings,
+  openNativeExactAlarmSettings,
 } from '../utils/smbNative';
 import {
   RestoreCandidateItem,
@@ -317,6 +324,13 @@ interface SyncContextType {
   backgroundDaemonActive: boolean;
   setBackgroundDaemonActive: (val: boolean) => void;
   triggerBackgroundSyncTick: () => void;
+
+  // Native Android Background Scheduler
+  backgroundSchedulerStatus: NativeBackgroundSchedulerStatus;
+  refreshBackgroundSchedulerStatus: () => NativeBackgroundSchedulerStatus;
+  rescheduleBackgroundSyncNow: () => NativeBackgroundSchedulerStatus;
+  openBatteryOptimizationSettingsNow: () => boolean;
+  openExactAlarmSettingsNow: () => boolean;
 
   // Tailscale VPN Automation
   tailscaleStatus: TailscaleNativeStatus;
@@ -568,6 +582,8 @@ export const SyncProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [notificationStatus, setNotificationStatus] = useState<NativeNotificationStatus>(() =>
     getNativeNotificationStatus()
   );
+  const [backgroundSchedulerStatus, setBackgroundSchedulerStatus] =
+    useState<NativeBackgroundSchedulerStatus>(() => getNativeBackgroundSchedulerStatus());
   const lastSkipNotificationRef = useRef<Record<string, number>>({});
   const [phoneBackupPermissionStatus, setPhoneBackupPermissionStatus] =
     useState<PhoneBackupPermissionStatus>(() => getPhoneBackupPermissionStatusNative());
@@ -765,26 +781,45 @@ export const SyncProvider: React.FC<{ children: React.ReactNode }> = ({ children
       setVaultMeta(nativeSnapshot.vaultMeta);
       setSmbDrives(nativeSnapshot.smbDrives);
       setActiveDriveId(nativeSnapshot.activeDriveId || nativeSnapshot.smbDrives[0]?.id || '');
+      jobsRef.current = nativeSnapshot.jobs;
       setJobs(nativeSnapshot.jobs);
       setSettings(nativeSnapshot.settings);
       setDeviceStorage(nativeSnapshot.deviceStorage);
       setBackgroundDaemonActive(nativeSnapshot.backgroundDaemonActive);
       setIsDemoMode(nativeSnapshot.isDemoMode);
-      if (nativeSnapshot.allLogs.length > 0) setAllLogs(nativeSnapshot.allLogs);
-      if (nativeSnapshot.sessionHistory.length > 0) setSessionHistory(nativeSnapshot.sessionHistory);
+      if (nativeSnapshot.allLogs.length > 0) {
+        allLogsRef.current = nativeSnapshot.allLogs;
+        setAllLogs(nativeSnapshot.allLogs);
+      }
+      if (nativeSnapshot.sessionHistory.length > 0) {
+        sessionHistoryRef.current = nativeSnapshot.sessionHistory;
+        setSessionHistory(nativeSnapshot.sessionHistory);
+      }
       if (nativeSnapshot.updateConfig) {
         setUpdateConfig(resolveUpdateConfig(nativeSnapshot.updateConfig));
+      }
+      const bgTs =
+        nativeSnapshot.lastNativeBackgroundRunAt ||
+        (nativeSnapshot.lastWriter === 'native_bg' ? nativeSnapshot.savedAt : 0);
+      if (bgTs) {
+        try {
+          localStorage.setItem('smb_last_applied_bg_ts', String(bgTs));
+        } catch {}
       }
       try {
         localStorage.setItem('smb_device_storage', JSON.stringify(nativeSnapshot.deviceStorage));
         if (nativeSnapshot.isDemoMode) localStorage.setItem('smb_sync_is_demo', 'true');
       } catch {}
-    } else if (nativeSnapshot?.updateConfig && !localStorage.getItem('smb_sync_update_config')) {
-      setUpdateConfig(resolveUpdateConfig(nativeSnapshot.updateConfig));
+    } else {
+      if (nativeSnapshot?.updateConfig && !localStorage.getItem('smb_sync_update_config')) {
+        setUpdateConfig(resolveUpdateConfig(nativeSnapshot.updateConfig));
+      }
+      reconcileNativeBackgroundRuns(nativeSnapshot);
     }
 
     hasHydratedPersistentRef.current = true;
     setPersistentStorageInfo(queryPersistentStorageInfo());
+    refreshBackgroundSchedulerStatus();
 
     let cancelled = false;
     void (async () => {
@@ -1021,7 +1056,7 @@ export const SyncProvider: React.FC<{ children: React.ReactNode }> = ({ children
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Fast config snapshot persistence (drives, vault, jobs, settings, logs) — omits large file catalogs
+  // Fast config snapshot persistence (drives, vault, jobs, settings, logs, sha receipts) — omits large file catalogs
   useEffect(() => {
     if (!hasHydratedPersistentRef.current) return;
     const timer = setTimeout(() => {
@@ -1037,9 +1072,11 @@ export const SyncProvider: React.FC<{ children: React.ReactNode }> = ({ children
         allLogs,
         sessionHistory,
         updateConfig,
+        localShaReceipts: localShaReceiptsRef.current,
       });
       void saveNativePersistentSnapshotAsync(snapshot).then(() => {
         setPersistentStorageInfo(queryPersistentStorageInfo());
+        refreshBackgroundSchedulerStatus();
       });
     }, 350);
     return () => clearTimeout(timer);
@@ -2719,6 +2756,105 @@ export const SyncProvider: React.FC<{ children: React.ReactNode }> = ({ children
     return openNativeNotificationSettings();
   };
 
+  const getLastAppliedBgTs = (): number => {
+    try {
+      return Number(localStorage.getItem('smb_last_applied_bg_ts')) || 0;
+    } catch {
+      return 0;
+    }
+  };
+
+  const saveLastAppliedBgTs = (ts: number) => {
+    try {
+      localStorage.setItem('smb_last_applied_bg_ts', String(ts));
+    } catch {}
+  };
+
+  const refreshBackgroundSchedulerStatus = (): NativeBackgroundSchedulerStatus => {
+    const next = getNativeBackgroundSchedulerStatus();
+    setBackgroundSchedulerStatus((prev) => {
+      if (
+        prev.isNative === next.isNative &&
+        prev.alarmScheduled === next.alarmScheduled &&
+        prev.nextAlarmAt === next.nextAlarmAt &&
+        prev.nextJobName === next.nextJobName &&
+        prev.usingExactAlarm === next.usingExactAlarm &&
+        prev.canScheduleExactAlarms === next.canScheduleExactAlarms &&
+        prev.ignoringBatteryOptimizations === next.ignoringBatteryOptimizations &&
+        prev.jobSchedulerActive === next.jobSchedulerActive &&
+        prev.lastNativeRunAt === next.lastNativeRunAt &&
+        prev.lastNativeRunStatus === next.lastNativeRunStatus &&
+        prev.lastNativeRunSummary === next.lastNativeRunSummary
+      ) {
+        return prev;
+      }
+      return next;
+    });
+    return next;
+  };
+
+  const rescheduleBackgroundSyncNow = (): NativeBackgroundSchedulerStatus => {
+    syncPersistentStorageNow();
+    const next = rescheduleNativeBackgroundSync();
+    setBackgroundSchedulerStatus(next);
+    return next;
+  };
+
+  const openBatteryOptimizationSettingsNow = (): boolean => {
+    const opened = openNativeBatteryOptimizationSettings();
+    setTimeout(() => refreshBackgroundSchedulerStatus(), 1500);
+    return opened;
+  };
+
+  const openExactAlarmSettingsNow = (): boolean => {
+    const opened = openNativeExactAlarmSettings();
+    setTimeout(() => refreshBackgroundSchedulerStatus(), 1500);
+    return opened;
+  };
+
+  const reconcileNativeBackgroundRuns = (
+    preloadedSnapshot?: PersistentAppSnapshot | null
+  ): boolean => {
+    const nativeSnapshot =
+      preloadedSnapshot !== undefined ? preloadedSnapshot : loadNativePersistentSnapshot();
+    if (!nativeSnapshot) return false;
+
+    const lastAppliedTs = getLastAppliedBgTs();
+    const res = reconcileBackgroundRunSnapshot(
+      {
+        jobs: jobsRef.current,
+        allLogs: allLogsRef.current,
+        sessionHistory: sessionHistoryRef.current,
+        localShaReceipts: localShaReceiptsRef.current,
+      },
+      nativeSnapshot,
+      lastAppliedTs
+    );
+    if (!res.hasNewBackgroundData) {
+      return false;
+    }
+
+    jobsRef.current = res.mergedJobs;
+    allLogsRef.current = res.mergedLogs;
+    sessionHistoryRef.current = res.mergedSessions;
+    localShaReceiptsRef.current = res.mergedShaReceipts;
+    setJobs(res.mergedJobs);
+    setAllLogs(res.mergedLogs);
+    setSessionHistory(res.mergedSessions);
+
+    const hydratedLocal = applySha256ReceiptsToLocalFiles(
+      localFilesRef.current,
+      res.mergedShaReceipts
+    );
+    if (hydratedLocal.hydratedCount > 0) {
+      localFilesRef.current = hydratedLocal.files;
+      setLocalFiles(hydratedLocal.files);
+    }
+
+    saveLastAppliedBgTs(res.bgMarkerTs);
+    return true;
+  };
+
   const sendTestNotification = async (): Promise<{
     success: boolean;
     method: 'android' | 'web' | 'none';
@@ -3116,17 +3252,21 @@ export const SyncProvider: React.FC<{ children: React.ReactNode }> = ({ children
     refreshTailscaleStatus();
     refreshNotificationStatus();
     refreshPhoneBackupPermissionStatus();
+    refreshBackgroundSchedulerStatus();
     const handleFocusOrVisible = () => {
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       refreshTailscaleStatus();
       refreshNotificationStatus();
       refreshPhoneBackupPermissionStatus();
+      reconcileNativeBackgroundRuns();
+      refreshBackgroundSchedulerStatus();
     };
     window.addEventListener('focus', handleFocusOrVisible);
     document.addEventListener('visibilitychange', handleFocusOrVisible);
     const interval = setInterval(() => {
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       refreshTailscaleStatus();
+      refreshBackgroundSchedulerStatus();
     }, 15000);
     return () => {
       window.removeEventListener('focus', handleFocusOrVisible);
@@ -5109,6 +5249,8 @@ export const SyncProvider: React.FC<{ children: React.ReactNode }> = ({ children
     if (!backgroundDaemonActive) return;
 
     const checkAndRunOverdueJobs = () => {
+      reconcileNativeBackgroundRuns();
+      refreshBackgroundSchedulerStatus();
       const now = Date.now();
       for (const job of jobsRef.current) {
         const deferredUntil = autoDeferredUntilRef.current[job.id] || 0;
@@ -5129,6 +5271,8 @@ export const SyncProvider: React.FC<{ children: React.ReactNode }> = ({ children
     let lastResumeCheckAt = 0;
     const handleVisibilityOrFocus = () => {
       if (document.visibilityState === 'hidden') return;
+      reconcileNativeBackgroundRuns();
+      refreshBackgroundSchedulerStatus();
       const now = Date.now();
       if (now - lastResumeCheckAt < 15000) return;
       if (resumeDebounceTimer) clearTimeout(resumeDebounceTimer);
@@ -5497,6 +5641,11 @@ export const SyncProvider: React.FC<{ children: React.ReactNode }> = ({ children
         backgroundDaemonActive,
         setBackgroundDaemonActive,
         triggerBackgroundSyncTick,
+        backgroundSchedulerStatus,
+        refreshBackgroundSchedulerStatus,
+        rescheduleBackgroundSyncNow,
+        openBatteryOptimizationSettingsNow,
+        openExactAlarmSettingsNow,
         tailscaleStatus,
         refreshTailscaleStatus,
         connectTailscaleNow,

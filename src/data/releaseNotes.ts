@@ -22,6 +22,41 @@ export interface ReleaseNoteEntry {
 
 export const RELEASE_NOTES: ReleaseNoteEntry[] = [
   {
+    id: 'v2.5.19',
+    version: '2.5.19',
+    buildNumber: 224,
+    headline: 'True Native Android Background Scheduler & Headless Sync Service',
+    summary:
+      'Scheduled sync jobs now wake Android and execute completely headlessly using AlarmManager, JobScheduler, and an Android Foreground Service—even when the app is closed, swiped away, or after device reboot.',
+    highlights: [
+      'Native Android AlarmManager + JobScheduler + BOOT_COMPLETED receiver schedules and runs overdue jobs without opening the UI',
+      'Headless BackgroundSyncService streams SMB transfers with SHA-256 verification, Tailscale auto-connect/disconnect, and Android Keystore vault decryption',
+      'One-tap Unrestricted Battery & Exact Alarm controls plus automatic UI reconciliation of logs, sessions, and job outcomes',
+    ],
+    relatedTab: 'jobs',
+    relatedTabLabel: 'Open Sync Jobs & Schedule',
+    changes: [
+      {
+        category: 'Added',
+        title: 'Headless Native BackgroundSyncService & AlarmManager Scheduler',
+        detail:
+          'Added BroadcastReceiver, JobScheduler fallback, BOOT_COMPLETED re-arming, and a Foreground Service that scans device media/files and uploads directly via SMBJ while the app is closed.',
+      },
+      {
+        category: 'Added',
+        title: 'Battery Optimization & Exact Alarm Quick Controls',
+        detail:
+          'Added real native AlarmManager/battery exemption telemetry and one-tap OS settings prompts inside Sync Jobs and Settings.',
+      },
+      {
+        category: 'Fixed',
+        title: 'Unattended Vault Decryption & State Reconciliation',
+        detail:
+          'Preserved Android Hardware Keystore background unlock flags in on-device snapshots and merged headless job results seamlessly back into the UI on launch.',
+      },
+    ],
+  },
+  {
     id: 'v2.5.18',
     version: '2.5.18',
     buildNumber: 223,

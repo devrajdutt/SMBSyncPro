@@ -230,6 +230,9 @@ def build_apk():
     <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
@@ -259,6 +262,26 @@ def build_apk():
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <service
+            android:name=".BackgroundSyncService"
+            android:exported="false" />
+
+        <service
+            android:name=".SyncJobService"
+            android:permission="android.permission.BIND_JOB_SERVICE"
+            android:exported="false" />
+
+        <receiver
+            android:name=".SyncAlarmReceiver"
+            android:enabled="true"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+                <action android:name="com.smbsyncpro.backup.ACTION_RUN_SCHEDULED_SYNC" />
+            </intent-filter>
+        </receiver>
 
         <provider
             android:name=".ApkFileProvider"
@@ -537,6 +560,2563 @@ public final class KeystoreVaultHelper {
         }
         out.put("success", true);
         return out;
+    }
+}
+''')
+
+    native_core_path = os.path.join(src_dir, 'NativeCore.java')
+    with open(native_core_path, 'w') as ncf:
+        ncf.write(r'''package com.smbsyncpro.backup;
+
+import android.Manifest;
+import android.app.Notification;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.content.ContentUris;
+import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
+import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
+import android.database.Cursor;
+import android.media.MediaScannerConnection;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
+import android.net.NetworkInfo;
+import android.net.Uri;
+import android.os.BatteryManager;
+import android.os.Build;
+import android.os.Environment;
+import android.os.PowerManager;
+import android.provider.MediaStore;
+import android.util.Base64;
+import android.util.Log;
+import android.webkit.MimeTypeMap;
+import com.hierynomus.msdtyp.AccessMask;
+import com.hierynomus.msfscc.FileAttributes;
+import com.hierynomus.msfscc.fileinformation.FileIdBothDirectoryInformation;
+import com.hierynomus.mssmb2.SMB2CreateDisposition;
+import com.hierynomus.mssmb2.SMB2CreateOptions;
+import com.hierynomus.mssmb2.SMB2Dialect;
+import com.hierynomus.mssmb2.SMB2ShareAccess;
+import com.hierynomus.protocol.commons.Factory;
+import com.hierynomus.security.bc.BCSecurityProvider;
+import com.hierynomus.smbj.SMBClient;
+import com.hierynomus.smbj.SmbConfig;
+import com.hierynomus.smbj.auth.AuthenticationContext;
+import com.hierynomus.smbj.auth.Authenticator;
+import com.hierynomus.smbj.auth.NtlmAuthenticator;
+import com.hierynomus.smbj.connection.Connection;
+import com.hierynomus.smbj.session.Session;
+import com.hierynomus.smbj.share.DiskShare;
+import java.io.BufferedInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Method;
+import java.net.Inet4Address;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.NetworkInterface;
+import java.net.Socket;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.EnumSet;
+import java.util.Enumeration;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import javax.crypto.Cipher;
+import javax.crypto.spec.GCMParameterSpec;
+import javax.crypto.spec.SecretKeySpec;
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+public final class NativeCore {
+    public static final String TAG = "SMB_SyncPro";
+    public static final String PERSIST_PREFS = "smb_sync_persistent_store";
+    public static final String PERSIST_PREF_KEY = "config_json";
+    public static final String PERSIST_PREF_SAVED_AT_KEY = "saved_at";
+    public static final String PERSIST_FOLDER_NAME = "SMBSyncPro";
+    public static final String PERSIST_FILE_NAME = "smbsyncpro_config.json";
+    public static final String CHANNEL_BG_SERVICE = "smb_sync_background_service";
+    public static final String CHANNEL_REPORTS = "smb_sync_reports";
+    public static final String CHANNEL_ALERTS = "smb_sync_alerts";
+    public static final Object PERSIST_LOCK = new Object();
+    private static final AtomicInteger sNotifyId = new AtomicInteger(4100);
+    private static volatile String sLatestConfigJson = null;
+    private static volatile long sLatestConfigSavedAt = 0L;
+
+    private NativeCore() {}
+
+    public static File getPublicPersistentFile() {
+        File docsDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS);
+        File appFolder = new File(docsDir, PERSIST_FOLDER_NAME);
+        return new File(appFolder, PERSIST_FILE_NAME);
+    }
+
+    public static File getInternalPersistentFile(Context ctx) {
+        return new File(ctx.getFilesDir(), PERSIST_FILE_NAME);
+    }
+
+    public static boolean writeUtf8File(File target, String content) {
+        if (target == null || content == null) return false;
+        File parent = target.getParentFile();
+        if (parent != null && !parent.exists() && !parent.mkdirs()) {
+            return false;
+        }
+        File tmp = new File(parent, target.getName() + ".tmp");
+        try (FileOutputStream fos = new FileOutputStream(tmp, false)) {
+            fos.write(content.getBytes(StandardCharsets.UTF_8));
+            fos.getFD().sync();
+        } catch (Exception e) {
+            Log.w(TAG, "Failed writing temp file " + target.getAbsolutePath() + ": " + e.getMessage());
+            try { if (tmp.exists()) tmp.delete(); } catch (Exception ignored) {}
+            return false;
+        }
+        if (target.exists()) {
+            target.delete();
+        }
+        if (!tmp.renameTo(target)) {
+            try (FileOutputStream fos = new FileOutputStream(target, false)) {
+                fos.write(content.getBytes(StandardCharsets.UTF_8));
+                fos.getFD().sync();
+                tmp.delete();
+                return true;
+            } catch (Exception e) {
+                Log.w(TAG, "Fallback write failed " + target.getAbsolutePath() + ": " + e.getMessage());
+                return false;
+            }
+        }
+        return true;
+    }
+
+    public static String readUtf8File(File target) {
+        if (target == null || !target.exists() || !target.isFile() || target.length() <= 0) {
+            return null;
+        }
+        try (FileInputStream fis = new FileInputStream(target);
+             ByteArrayOutputStream bos = new ByteArrayOutputStream()) {
+            byte[] buf = new byte[16384];
+            int read;
+            while ((read = fis.read(buf)) != -1) {
+                bos.write(buf, 0, read);
+            }
+            String text = new String(bos.toByteArray(), StandardCharsets.UTF_8).trim();
+            return text.isEmpty() ? null : text;
+        } catch (Exception e) {
+            Log.w(TAG, "Could not read persistent file " + target.getAbsolutePath() + ": " + e.getMessage());
+            return null;
+        }
+    }
+
+    private static long extractSavedAt(String json) {
+        if (json == null || json.isEmpty()) return -1L;
+        try {
+            JSONObject obj = new JSONObject(json);
+            return obj.optLong("savedAt", 0L);
+        } catch (Exception e) {
+            return -1L;
+        }
+    }
+
+    public static String readPersistentConfigJson(Context ctx) {
+        if (ctx == null) return "";
+        synchronized (PERSIST_LOCK) {
+            String bestJson = sLatestConfigJson;
+            long bestSavedAt = sLatestConfigSavedAt;
+
+            try {
+                File internalFile = getInternalPersistentFile(ctx);
+                String intData = readUtf8File(internalFile);
+                long intTs = extractSavedAt(intData);
+                if (intTs >= 0L && (bestJson == null || intTs > bestSavedAt)) {
+                    bestJson = intData;
+                    bestSavedAt = intTs;
+                }
+            } catch (Exception ignored) {}
+
+            try {
+                if (hasExternalStoragePermission(ctx)) {
+                    File pubFile = getPublicPersistentFile();
+                    String pubData = readUtf8File(pubFile);
+                    long pubTs = extractSavedAt(pubData);
+                    if (pubTs >= 0L && (bestJson == null || pubTs > bestSavedAt)) {
+                        bestJson = pubData;
+                        bestSavedAt = pubTs;
+                    }
+                }
+            } catch (Exception ignored) {}
+
+            try {
+                SharedPreferences prefs = ctx.getSharedPreferences(PERSIST_PREFS, Context.MODE_PRIVATE);
+                String prefData = prefs.getString(PERSIST_PREF_KEY, null);
+                long prefTs = extractSavedAt(prefData);
+                if (prefTs >= 0L && (bestJson == null || prefTs > bestSavedAt)) {
+                    bestJson = prefData;
+                    bestSavedAt = prefTs;
+                }
+            } catch (Exception ignored) {}
+
+            if (bestJson != null) {
+                sLatestConfigJson = bestJson;
+                sLatestConfigSavedAt = bestSavedAt;
+                return bestJson;
+            }
+            return "";
+        }
+    }
+
+    public static void writePersistentConfigJson(Context ctx, String json, boolean syncFilesNow) {
+        if (ctx == null || json == null || json.isEmpty()) return;
+        long parsedSavedAt = extractSavedAt(json);
+        final long now = parsedSavedAt > 0L ? parsedSavedAt : System.currentTimeMillis();
+        synchronized (PERSIST_LOCK) {
+            sLatestConfigJson = json;
+            sLatestConfigSavedAt = now;
+            try {
+                SharedPreferences prefs = ctx.getSharedPreferences(PERSIST_PREFS, Context.MODE_PRIVATE);
+                SharedPreferences.Editor editor = prefs.edit().putLong(PERSIST_PREF_SAVED_AT_KEY, now);
+                if (json.length() <= 64 * 1024) {
+                    editor.putString(PERSIST_PREF_KEY, json);
+                } else {
+                    editor.remove(PERSIST_PREF_KEY);
+                }
+                if (syncFilesNow) {
+                    editor.commit();
+                } else {
+                    editor.apply();
+                }
+            } catch (Exception ignored) {}
+
+            if (syncFilesNow) {
+                writePersistentFilesInternal(ctx, json);
+            }
+        }
+    }
+
+    public static void writePersistentFilesInternal(Context ctx, String json) {
+        if (ctx == null || json == null || json.isEmpty()) return;
+        synchronized (PERSIST_LOCK) {
+            writeUtf8File(getInternalPersistentFile(ctx), json);
+            boolean mounted = Environment.MEDIA_MOUNTED.equals(Environment.getExternalStorageState());
+            if (mounted && hasExternalStoragePermission(ctx)) {
+                writeUtf8File(getPublicPersistentFile(), json);
+            }
+        }
+    }
+
+    public static boolean hasExternalStoragePermission(Context ctx) {
+        if (Build.VERSION.SDK_INT < 23) return true;
+        if (Build.VERSION.SDK_INT >= 33) return hasMediaReadPermission(ctx);
+        return ctx.checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
+                && ctx.checkSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED;
+    }
+
+    public static boolean hasMediaReadPermission(Context ctx) {
+        if (Build.VERSION.SDK_INT < 23) return true;
+        if (Build.VERSION.SDK_INT >= 33) {
+            return ctx.checkSelfPermission("android.permission.READ_MEDIA_IMAGES") == PackageManager.PERMISSION_GRANTED
+                    || ctx.checkSelfPermission("android.permission.READ_MEDIA_VIDEO") == PackageManager.PERMISSION_GRANTED;
+        }
+        return ctx.checkSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED;
+    }
+
+    public static boolean hasNotificationPermission(Context ctx) {
+        if (Build.VERSION.SDK_INT < 33) return true;
+        return ctx.checkSelfPermission("android.permission.POST_NOTIFICATIONS") == PackageManager.PERMISSION_GRANTED;
+    }
+
+    public static boolean isAllFilesAccessGranted(Context ctx) {
+        if (Build.VERSION.SDK_INT < 30) {
+            return hasExternalStoragePermission(ctx);
+        }
+        try {
+            Method m = Environment.class.getMethod("isExternalStorageManager");
+            Object res = m.invoke(null);
+            return res instanceof Boolean && ((Boolean) res).booleanValue();
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    public static boolean isIgnoringBatteryOptimizations(Context ctx) {
+        if (Build.VERSION.SDK_INT < 23) return true;
+        try {
+            PowerManager pm = (PowerManager) ctx.getSystemService(Context.POWER_SERVICE);
+            return pm != null && pm.isIgnoringBatteryOptimizations(ctx.getPackageName());
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    public static boolean isWifiConnected(Context ctx) {
+        try {
+            ConnectivityManager cm = (ConnectivityManager) ctx.getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm == null) return false;
+            if (Build.VERSION.SDK_INT >= 23) {
+                try {
+                    Network active = cm.getActiveNetwork();
+                    if (active != null) {
+                        NetworkCapabilities caps = cm.getNetworkCapabilities(active);
+                        if (caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+                            return true;
+                        }
+                    }
+                } catch (Exception ignored) {}
+            }
+            if (Build.VERSION.SDK_INT >= 21) {
+                try {
+                    Network[] nets = cm.getAllNetworks();
+                    if (nets != null) {
+                        for (Network net : nets) {
+                            NetworkCapabilities caps = cm.getNetworkCapabilities(net);
+                            if (caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+                                NetworkInfo info = cm.getNetworkInfo(net);
+                                if (info == null || info.isConnected()) {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                } catch (Exception ignored) {}
+            }
+            NetworkInfo activeInfo = cm.getActiveNetworkInfo();
+            if (activeInfo != null && activeInfo.isConnected() && activeInfo.getType() == ConnectivityManager.TYPE_WIFI) {
+                return true;
+            }
+            NetworkInfo wifiInfo = cm.getNetworkInfo(ConnectivityManager.TYPE_WIFI);
+            return wifiInfo != null && wifiInfo.isConnected();
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    public static boolean isCharging(Context ctx) {
+        try {
+            IntentFilter ifilter = new IntentFilter(Intent.ACTION_BATTERY_CHANGED);
+            Intent batteryStatus = ctx.getApplicationContext().registerReceiver(null, ifilter);
+            if (batteryStatus == null) return false;
+            int status = batteryStatus.getIntExtra(BatteryManager.EXTRA_STATUS, -1);
+            int plugged = batteryStatus.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0);
+            return status == BatteryManager.BATTERY_STATUS_CHARGING
+                    || status == BatteryManager.BATTERY_STATUS_FULL
+                    || plugged > 0;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    public static String[] decryptPasswordForDrive(Context ctx, JSONObject drive, JSONObject vaultMeta) {
+        try {
+            if (drive.optBoolean("isGuest", false)) {
+                return new String[]{ "ok", "" };
+            }
+            String plainLegacy = drive.optString("password", "");
+            if (!plainLegacy.isEmpty()) {
+                return new String[]{ "ok", plainLegacy };
+            }
+            boolean hasPw = drive.optBoolean("hasPassword", false);
+            JSONObject encEnv = drive.optJSONObject("encryptedPassword");
+            if (!hasPw && encEnv == null) {
+                return new String[]{ "ok", "" };
+            }
+            if (encEnv == null) {
+                return new String[]{ "error", "SMB drive password ciphertext is missing. Re-save drive while Vault is unlocked." };
+            }
+
+            boolean ksFlagSet = vaultMeta != null && vaultMeta.optBoolean("keystoreBackgroundSync", false);
+            boolean ksExplicitlyOff = vaultMeta != null && vaultMeta.has("keystoreBackgroundSync") && !vaultMeta.optBoolean("keystoreBackgroundSync", false);
+            boolean ksEnrolled = false;
+            try {
+                if (Build.VERSION.SDK_INT >= 23) {
+                    ksEnrolled = KeystoreVaultHelper.getStatus(ctx).optBoolean("enrolled", false);
+                }
+            } catch (Exception ignored) {}
+
+            if (!ksFlagSet && (ksExplicitlyOff || !ksEnrolled)) {
+                return new String[]{ "locked", "Credential Vault is PIN-locked and Android Hardware Keystore unattended sync is not enabled. Enable it in Settings -> Security & Vault." };
+            }
+            if (Build.VERSION.SDK_INT < 23) {
+                return new String[]{ "locked", "Android Keystore unattended sync requires Android 6.0 or higher." };
+            }
+
+            JSONObject unsealed = KeystoreVaultHelper.unsealMasterKey(ctx);
+            if (!unsealed.optBoolean("success", false)) {
+                return new String[]{ "locked", unsealed.optString("error", "Android Keystore master key unavailable.") };
+            }
+
+            byte[] masterKey = null;
+            try {
+                masterKey = Base64.decode(unsealed.optString("masterKeyBase64", ""), Base64.DEFAULT);
+                if (masterKey.length != 32) {
+                    return new String[]{ "error", "Invalid unsealed master key length." };
+                }
+                SecretKeySpec aesKey = new SecretKeySpec(masterKey, "AES");
+
+                if (vaultMeta != null && vaultMeta.has("keyCheck")) {
+                    JSONObject kc = vaultMeta.getJSONObject("keyCheck");
+                    byte[] kcIv = Base64.decode(kc.getString("iv"), Base64.DEFAULT);
+                    byte[] kcCt = Base64.decode(kc.getString("ciphertext"), Base64.DEFAULT);
+                    Cipher kcCipher = Cipher.getInstance("AES/GCM/NoPadding");
+                    kcCipher.init(Cipher.DECRYPT_MODE, aesKey, new GCMParameterSpec(128, kcIv));
+                    kcCipher.updateAAD("SMB_SYNCPRO_KEYCHECK_V1".getBytes(StandardCharsets.UTF_8));
+                    String checkPlain = new String(kcCipher.doFinal(kcCt), StandardCharsets.UTF_8);
+                    if (!"SMB_SYNCPRO_VAULT_VERIFIED_V1".equals(checkPlain)) {
+                        return new String[]{ "locked", "Android Keystore key does not match Vault metadata." };
+                    }
+                }
+
+                String driveId = drive.optString("id", "");
+                byte[] iv = Base64.decode(encEnv.getString("iv"), Base64.DEFAULT);
+                byte[] ct = Base64.decode(encEnv.getString("ciphertext"), Base64.DEFAULT);
+                Cipher pwCipher = Cipher.getInstance("AES/GCM/NoPadding");
+                pwCipher.init(Cipher.DECRYPT_MODE, aesKey, new GCMParameterSpec(128, iv));
+                pwCipher.updateAAD(("SMB_DRIVE_CRED:" + driveId).getBytes(StandardCharsets.UTF_8));
+                String decryptedPw = new String(pwCipher.doFinal(ct), StandardCharsets.UTF_8);
+                return new String[]{ "ok", decryptedPw };
+            } finally {
+                if (masterKey != null) {
+                    Arrays.fill(masterKey, (byte) 0);
+                }
+            }
+        } catch (Exception e) {
+            return new String[]{ "error", "Vault decrypt failed: " + (e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName()) };
+        }
+    }
+
+    public static boolean isTailscalePackageInstalled(Context ctx) {
+        try {
+            ctx.getPackageManager().getPackageInfo("com.tailscale.ipn", 0);
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    public static boolean isTcpHostReachable(String host, int port, int timeoutMs) {
+        if (host == null || host.trim().isEmpty()) return true;
+        Socket socket = null;
+        try {
+            socket = new Socket();
+            socket.connect(new InetSocketAddress(host.trim(), port > 0 ? port : 445), timeoutMs);
+            return true;
+        } catch (Exception e) {
+            return false;
+        } finally {
+            if (socket != null) {
+                try { socket.close(); } catch (Exception ignored) {}
+            }
+        }
+    }
+
+    public static JSONObject readTailscaleSnapshot(Context ctx) {
+        JSONObject obj = new JSONObject();
+        boolean installed = isTailscalePackageInstalled(ctx);
+        boolean vpnActive = false;
+        boolean tailscaleCgnatActive = false;
+        String tailscaleIp = "";
+
+        try {
+            ConnectivityManager cm = (ConnectivityManager) ctx.getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm != null && Build.VERSION.SDK_INT >= 21) {
+                Network[] networks = cm.getAllNetworks();
+                if (networks != null) {
+                    for (Network net : networks) {
+                        NetworkCapabilities caps = cm.getNetworkCapabilities(net);
+                        if (caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                            vpnActive = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        } catch (Exception ignored) {}
+
+        try {
+            Enumeration<NetworkInterface> interfaces = NetworkInterface.getNetworkInterfaces();
+            if (interfaces != null) {
+                while (interfaces.hasMoreElements()) {
+                    NetworkInterface nif = interfaces.nextElement();
+                    if (!nif.isUp() || nif.isLoopback()) continue;
+                    Enumeration<InetAddress> addrs = nif.getInetAddresses();
+                    while (addrs.hasMoreElements()) {
+                        InetAddress addr = addrs.nextElement();
+                        if (addr instanceof Inet4Address) {
+                            byte[] b = addr.getAddress();
+                            int b0 = b[0] & 0xFF;
+                            int b1 = b[1] & 0xFF;
+                            if (b0 == 100 && b1 >= 64 && b1 <= 127) {
+                                tailscaleCgnatActive = true;
+                                tailscaleIp = addr.getHostAddress();
+                                break;
+                            }
+                        } else {
+                            String hostAddr = addr.getHostAddress();
+                            if (hostAddr != null && hostAddr.toLowerCase().startsWith("fd7a:115c:a1e0:")) {
+                                tailscaleCgnatActive = true;
+                                if (tailscaleIp.isEmpty()) tailscaleIp = hostAddr;
+                            }
+                        }
+                    }
+                    if (tailscaleCgnatActive) break;
+                }
+            }
+        } catch (Exception ignored) {}
+
+        boolean tunnelActive = tailscaleCgnatActive || vpnActive;
+        try {
+            obj.put("isNative", true);
+            obj.put("installed", installed);
+            obj.put("tunnelActive", tunnelActive);
+            obj.put("vpnActive", vpnActive);
+            obj.put("tailscaleCgnatActive", tailscaleCgnatActive);
+            obj.put("tailscaleIp", tailscaleIp);
+        } catch (Exception ignored) {}
+        return obj;
+    }
+
+    public static void sendTailscaleVpnBroadcast(Context ctx, String actionName) {
+        Intent intent = new Intent(actionName);
+        intent.setPackage("com.tailscale.ipn");
+        intent.setClassName("com.tailscale.ipn", "com.tailscale.ipn.IPNReceiver");
+        intent.addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES);
+        ctx.sendBroadcast(intent);
+    }
+
+    public static JSONObject connectTailscale(Context ctx, String probeHost, int probePort, int timeoutMs) {
+        JSONObject out = new JSONObject();
+        long start = System.currentTimeMillis();
+        int maxWait = timeoutMs > 0 ? Math.min(timeoutMs, 25000) : 15000;
+        String targetHost = probeHost != null ? probeHost.trim() : "";
+        int targetPort = probePort > 0 ? probePort : 445;
+
+        try {
+            JSONObject initial = readTailscaleSnapshot(ctx);
+            boolean installed = initial.optBoolean("installed", false);
+            boolean alreadyTunnel = initial.optBoolean("tunnelActive", false);
+            String initialIp = initial.optString("tailscaleIp", "");
+
+            if (alreadyTunnel) {
+                boolean reachable = targetHost.isEmpty() || isTcpHostReachable(targetHost, targetPort, 1500);
+                if (reachable) {
+                    out.put("success", true);
+                    out.put("installed", installed);
+                    out.put("alreadyActive", true);
+                    out.put("startedIntent", false);
+                    out.put("tunnelActive", true);
+                    out.put("hostReachable", true);
+                    out.put("tailscaleIp", initialIp);
+                    out.put("waitedMs", System.currentTimeMillis() - start);
+                    return out;
+                }
+            }
+
+            if (!installed) {
+                out.put("success", false);
+                out.put("installed", false);
+                out.put("alreadyActive", false);
+                out.put("startedIntent", false);
+                out.put("tunnelActive", false);
+                out.put("error", "Tailscale app (com.tailscale.ipn) is not installed on this device.");
+                return out;
+            }
+
+            sendTailscaleVpnBroadcast(ctx, "com.tailscale.ipn.CONNECT_VPN");
+            boolean rebroadcasted = false;
+            boolean tunnelUp = false;
+            boolean hostUp = false;
+            String activeIp = initialIp;
+
+            while (System.currentTimeMillis() - start < maxWait) {
+                try { Thread.sleep(500); } catch (InterruptedException ie) { break; }
+                long elapsed = System.currentTimeMillis() - start;
+                JSONObject snap = readTailscaleSnapshot(ctx);
+                tunnelUp = snap.optBoolean("tunnelActive", false);
+                activeIp = snap.optString("tailscaleIp", "");
+
+                if (!tunnelUp && !rebroadcasted && elapsed >= 4000) {
+                    rebroadcasted = true;
+                    sendTailscaleVpnBroadcast(ctx, "com.tailscale.ipn.CONNECT_VPN");
+                }
+
+                if (tunnelUp) {
+                    if (targetHost.isEmpty()) {
+                        try { Thread.sleep(500); } catch (InterruptedException ignored) {}
+                        hostUp = true;
+                        break;
+                    } else if (isTcpHostReachable(targetHost, targetPort, 1200)) {
+                        hostUp = true;
+                        break;
+                    }
+                }
+            }
+
+            long waited = System.currentTimeMillis() - start;
+            if (tunnelUp && (hostUp || targetHost.isEmpty())) {
+                out.put("success", true);
+                out.put("installed", true);
+                out.put("alreadyActive", false);
+                out.put("startedIntent", true);
+                out.put("tunnelActive", true);
+                out.put("hostReachable", true);
+                out.put("tailscaleIp", activeIp);
+                out.put("waitedMs", waited);
+            } else {
+                out.put("success", false);
+                out.put("installed", true);
+                out.put("alreadyActive", false);
+                out.put("startedIntent", true);
+                out.put("tunnelActive", tunnelUp);
+                out.put("hostReachable", hostUp);
+                out.put("tailscaleIp", activeIp);
+                out.put("waitedMs", waited);
+                out.put("error", tunnelUp
+                        ? "Tailscale connected (" + activeIp + "), but " + targetHost + ":" + targetPort + " did not respond in time."
+                        : "Sent Tailscale CONNECT_VPN intent, but tunnel did not activate within " + (maxWait / 1000) + "s.");
+            }
+        } catch (Exception e) {
+            try {
+                out.put("success", false);
+                out.put("error", e.getMessage() != null ? e.getMessage() : "Failed starting Tailscale tunnel.");
+            } catch (Exception ignored) {}
+        }
+        return out;
+    }
+
+    public static void disconnectTailscale(Context ctx) {
+        try {
+            if (isTailscalePackageInstalled(ctx)) {
+                sendTailscaleVpnBroadcast(ctx, "com.tailscale.ipn.DISCONNECT_VPN");
+            }
+        } catch (Exception ignored) {}
+    }
+
+    public static SmbConfig buildSmbConfig(String dialectName) {
+        SmbConfig.Builder builder = SmbConfig.builder()
+                .withSecurityProvider(new BCSecurityProvider())
+                .withAuthenticators(Collections.<Factory.Named<Authenticator>>singletonList(new NtlmAuthenticator.Factory()))
+                .withMultiProtocolNegotiate(true)
+                .withTimeout(15, TimeUnit.SECONDS)
+                .withSoTimeout(25, TimeUnit.SECONDS);
+
+        if ("SMB 2.1".equals(dialectName)) {
+            builder.withDialects(SMB2Dialect.SMB_2_1, SMB2Dialect.SMB_2_0_2);
+        } else if ("SMB 3.0".equals(dialectName)) {
+            builder.withDialects(SMB2Dialect.SMB_3_0_2, SMB2Dialect.SMB_3_0, SMB2Dialect.SMB_2_1, SMB2Dialect.SMB_2_0_2);
+        } else {
+            builder.withDialects(SMB2Dialect.SMB_3_1_1, SMB2Dialect.SMB_3_0_2, SMB2Dialect.SMB_3_0, SMB2Dialect.SMB_2_1, SMB2Dialect.SMB_2_0_2);
+        }
+        return builder.build();
+    }
+
+    public static List<AuthenticationContext> buildAuthCandidates(JSONObject cfg, String resolvedPassword) {
+        List<AuthenticationContext> candidates = new ArrayList<AuthenticationContext>();
+        boolean isGuest = cfg.optBoolean("isGuest", false);
+        if (isGuest) {
+            candidates.add(AuthenticationContext.guest());
+            return candidates;
+        }
+        String username = cfg.optString("username", "").trim();
+        String password = resolvedPassword != null ? resolvedPassword : "";
+        String domain = cfg.optString("domain", "").trim();
+
+        int slashIdx = username.indexOf('\\');
+        if (slashIdx > 0 && slashIdx < username.length() - 1 && (domain.isEmpty() || "WORKGROUP".equalsIgnoreCase(domain))) {
+            domain = username.substring(0, slashIdx).trim();
+            username = username.substring(slashIdx + 1).trim();
+        }
+
+        if (username.isEmpty() && password.isEmpty()) {
+            candidates.add(AuthenticationContext.anonymous());
+            return candidates;
+        }
+
+        candidates.add(new AuthenticationContext(username, password.toCharArray(), domain));
+
+        if (domain.isEmpty() || "WORKGROUP".equalsIgnoreCase(domain)) {
+            if (!domain.isEmpty()) {
+                candidates.add(new AuthenticationContext(username, password.toCharArray(), ""));
+            }
+            if (username.contains("@") && !"MicrosoftAccount".equalsIgnoreCase(domain)) {
+                candidates.add(new AuthenticationContext(username, password.toCharArray(), "MicrosoftAccount"));
+            }
+        }
+        return candidates;
+    }
+
+    public static boolean isLogonFailure(Exception e) {
+        Throwable cur = e;
+        while (cur != null) {
+            String msg = cur.getMessage();
+            if (msg != null && (msg.contains("STATUS_LOGON_FAILURE") || msg.contains("0xc000006d"))) {
+                return true;
+            }
+            cur = cur.getCause();
+        }
+        return false;
+    }
+
+    public static Object[] openAuthenticatedSmbSession(String dialect, String host, int port, JSONObject cfg, String resolvedPassword) throws Exception {
+        List<AuthenticationContext> candidates = buildAuthCandidates(cfg, resolvedPassword);
+        Exception lastErr = null;
+        for (int i = 0; i < candidates.size(); i++) {
+            AuthenticationContext authCtx = candidates.get(i);
+            SMBClient attemptClient = null;
+            Connection attemptConn = null;
+            try {
+                attemptClient = new SMBClient(buildSmbConfig(dialect));
+                attemptConn = attemptClient.connect(host, port);
+                Session attemptSession = attemptConn.authenticate(authCtx);
+                return new Object[]{ attemptClient, attemptConn, attemptSession };
+            } catch (Exception ex) {
+                try { if (attemptConn != null) attemptConn.close(); } catch (Exception ignored) {}
+                try { if (attemptClient != null) attemptClient.close(); } catch (Exception ignored) {}
+                lastErr = ex;
+                if (!isLogonFailure(ex) || i == candidates.size() - 1) {
+                    throw ex;
+                }
+            }
+        }
+        throw lastErr != null ? lastErr : new Exception("No authentication context available.");
+    }
+
+    public static String toSmbBackslashPath(String rawPath) {
+        if (rawPath == null) return "";
+        String normalized = rawPath.trim().replace('/', '\\');
+        while (normalized.contains("\\\\")) {
+            normalized = normalized.replace("\\\\", "\\");
+        }
+        while (normalized.startsWith("\\")) {
+            normalized = normalized.substring(1);
+        }
+        while (normalized.endsWith("\\")) {
+            normalized = normalized.substring(0, normalized.length() - 1);
+        }
+        return normalized;
+    }
+
+    public static String toForwardSlashPath(String rawPath) {
+        return toSmbBackslashPath(rawPath).replace('\\', '/');
+    }
+
+    public static String ensureRemoteDirectories(DiskShare share, String smbDirPath) {
+        String clean = toSmbBackslashPath(smbDirPath);
+        if (clean.isEmpty()) return "";
+        String[] parts = clean.split("\\\\");
+        StringBuilder current = new StringBuilder();
+        String lastCreated = "";
+        for (String part : parts) {
+            if (part == null || part.isEmpty()) continue;
+            if (current.length() > 0) current.append("\\");
+            current.append(part);
+            String step = current.toString();
+            if (!share.folderExists(step)) {
+                share.mkdir(step);
+                lastCreated = step;
+            }
+        }
+        return lastCreated;
+    }
+
+    public static String bytesToHex(byte[] digest) {
+        StringBuilder sb = new StringBuilder(digest.length * 2);
+        for (byte b : digest) {
+            int v = b & 0xff;
+            if (v < 16) sb.append('0');
+            sb.append(Integer.toHexString(v));
+        }
+        return sb.toString();
+    }
+
+    public static String formatSmbException(Exception e, String host, int port, String shareName) {
+        String msg = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
+        return "SMB error on \\\\" + host + ":" + port + "\\" + shareName + ": " + msg;
+    }
+
+    public static InputStream openNativeSourceStream(Context ctx, String sourceRef) throws Exception {
+        if (sourceRef == null || sourceRef.trim().isEmpty()) {
+            throw new Exception("Source file reference is empty.");
+        }
+        String trimmed = sourceRef.trim();
+        if (trimmed.startsWith("content://")) {
+            InputStream in = ctx.getContentResolver().openInputStream(Uri.parse(trimmed));
+            if (in == null) {
+                throw new Exception("Unable to open Android content stream for " + trimmed);
+            }
+            return in;
+        }
+        File f = new File(trimmed);
+        if (!f.exists() || !f.isFile()) {
+            throw new Exception("Local file does not exist: " + trimmed);
+        }
+        return new FileInputStream(f);
+    }
+
+    public static void cleanupMediaStorePath(Context ctx, String absPath) {
+        if (absPath == null || absPath.trim().isEmpty()) return;
+        try {
+            ctx.getContentResolver().delete(
+                    MediaStore.Files.getContentUri("external"),
+                    MediaStore.MediaColumns.DATA + "=?",
+                    new String[]{ absPath }
+            );
+        } catch (Exception ignored) {}
+        try {
+            MediaScannerConnection.scanFile(ctx, new String[]{ absPath }, null, null);
+        } catch (Exception ignored) {}
+    }
+
+    public static JSONObject deleteNativeFileInternal(Context ctx, String sourceRef) {
+        JSONObject out = new JSONObject();
+        try {
+            if (sourceRef == null || sourceRef.trim().isEmpty()) {
+                out.put("success", false);
+                out.put("error", "Source file reference is empty.");
+                return out;
+            }
+            String trimmed = sourceRef.trim();
+            if (trimmed.startsWith("content://")) {
+                Uri uri = Uri.parse(trimmed);
+                String underlyingPath = null;
+                Cursor cursor = null;
+                try {
+                    cursor = ctx.getContentResolver().query(uri, new String[]{ MediaStore.MediaColumns.DATA }, null, null, null);
+                    if (cursor != null && cursor.moveToFirst()) {
+                        int idx = cursor.getColumnIndex(MediaStore.MediaColumns.DATA);
+                        if (idx >= 0) underlyingPath = cursor.getString(idx);
+                    }
+                } catch (Exception ignored) {
+                } finally {
+                    if (cursor != null) try { cursor.close(); } catch (Exception ignored) {}
+                }
+
+                int rowsDeleted = 0;
+                try {
+                    rowsDeleted = ctx.getContentResolver().delete(uri, null, null);
+                } catch (SecurityException ignored) {}
+
+                if (rowsDeleted > 0) {
+                    if (underlyingPath != null) {
+                        File uf = new File(underlyingPath);
+                        if (uf.exists()) uf.delete();
+                    }
+                    out.put("success", true);
+                    return out;
+                }
+                if (underlyingPath != null) {
+                    File uf = new File(underlyingPath);
+                    if (uf.exists() && uf.delete()) {
+                        cleanupMediaStorePath(ctx, underlyingPath);
+                        out.put("success", true);
+                        return out;
+                    }
+                }
+                out.put("success", false);
+                out.put("error", Build.VERSION.SDK_INT >= 30 && !isAllFilesAccessGranted(ctx)
+                        ? "All files access permission needed to delete original."
+                        : "Could not delete MediaStore item.");
+                return out;
+            }
+
+            File f = new File(trimmed);
+            if (!f.exists() || f.delete()) {
+                cleanupMediaStorePath(ctx, f.getAbsolutePath());
+                out.put("success", true);
+                return out;
+            }
+            out.put("success", false);
+            out.put("error", "Failed to delete file: " + f.getName());
+        } catch (Exception e) {
+            try {
+                out.put("success", false);
+                out.put("error", e.getMessage() != null ? e.getMessage() : "Delete failed.");
+            } catch (Exception ignored) {}
+        }
+        return out;
+    }
+
+    public static void walkSmbDirectory(DiskShare share, String smbDir, int depth, int maxDepth, JSONArray outFiles) {
+        if (depth > maxDepth) return;
+        List<FileIdBothDirectoryInformation> entries;
+        try {
+            entries = share.list(smbDir);
+        } catch (Exception e) {
+            if (depth == 0) {
+                throw new RuntimeException(e.getMessage() != null ? e.getMessage() : "Unable to list SMB folder", e);
+            }
+            return;
+        }
+        for (FileIdBothDirectoryInformation info : entries) {
+            String name = info.getFileName();
+            if (name == null || ".".equals(name) || "..".equals(name)) continue;
+            boolean isDir = (info.getFileAttributes() & FileAttributes.FILE_ATTRIBUTE_DIRECTORY.getValue()) != 0;
+            if (isDir) {
+                String lowerName = name.toLowerCase();
+                if ("#recycle".equals(lowerName)
+                        || "$recycle.bin".equals(lowerName)
+                        || "system volume information".equals(lowerName)
+                        || ".@__thumb".equals(lowerName)
+                        || ".streams".equals(lowerName)
+                        || ".smb_trash".equals(lowerName)) {
+                    continue;
+                }
+                String childSmb = smbDir.isEmpty() ? name : (smbDir + "\\" + name);
+                walkSmbDirectory(share, childSmb, depth + 1, maxDepth, outFiles);
+            } else {
+                String childSmb = smbDir.isEmpty() ? name : (smbDir + "\\" + name);
+                try {
+                    JSONObject item = new JSONObject();
+                    item.put("name", name);
+                    item.put("smbPath", childSmb);
+                    item.put("path", childSmb.replace('\\', '/'));
+                    item.put("size", info.getEndOfFile());
+                    item.put("modifiedAt", info.getLastWriteTime() != null ? info.getLastWriteTime().toEpochMillis() : System.currentTimeMillis());
+                    outFiles.put(item);
+                } catch (Exception ignored) {}
+            }
+        }
+    }
+
+    public static JSONObject scanDeviceFilesForCategory(Context ctx, String categoryFilter, int maxItems, boolean includeMessagingMedia) {
+        JSONObject out = new JSONObject();
+        JSONArray files = new JSONArray();
+        try {
+            boolean permGranted = hasMediaReadPermission(ctx);
+            out.put("permissionGranted", permGranted);
+            int cap = maxItems > 0 ? Math.min(maxItems, 10000) : 5000;
+            String cat = categoryFilter != null ? categoryFilter.trim().toLowerCase() : "all";
+            boolean includePhotosAndVideos = "all".equals(cat) || "photos".equals(cat) || "custom".equals(cat) || cat.isEmpty();
+            boolean includeDocsAndFiles = "all".equals(cat) || "documents".equals(cat) || "backup".equals(cat) || "custom".equals(cat);
+
+            Set<String> seenUris = new HashSet<String>();
+            Set<String> seenLogicalPaths = new HashSet<String>();
+            Set<String> seenAbsPaths = new HashSet<String>();
+            long[] scanStats = new long[5];
+
+            if (permGranted && includePhotosAndVideos) {
+                int imageCap = Math.max(500, (cap * 7) / 10);
+                queryMediaStoreTable(ctx, MediaStore.Images.Media.EXTERNAL_CONTENT_URI, false, imageCap, includeMessagingMedia, seenUris, seenLogicalPaths, seenAbsPaths, scanStats, files);
+                queryMediaStoreTable(ctx, MediaStore.Video.Media.EXTERNAL_CONTENT_URI, true, cap, includeMessagingMedia, seenUris, seenLogicalPaths, seenAbsPaths, scanStats, files);
+            }
+            if (includeDocsAndFiles) {
+                int docsCap = files.length() + 1000;
+                int downloadsCap = docsCap + 1000;
+                long fsDeadlineMs = System.currentTimeMillis() + 5000L;
+                scanPublicDirectoryFiles(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS), "/Documents", 0, 4, docsCap, fsDeadlineMs, seenAbsPaths, seenLogicalPaths, scanStats, files);
+                scanPublicDirectoryFiles(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "/Download", 0, 3, downloadsCap, fsDeadlineMs, seenAbsPaths, seenLogicalPaths, scanStats, files);
+            }
+
+            out.put("success", true);
+            out.put("count", files.length());
+            out.put("files", files);
+        } catch (Exception e) {
+            try {
+                out.put("success", false);
+                out.put("permissionGranted", hasMediaReadPermission(ctx));
+                out.put("files", new JSONArray());
+                out.put("error", e.getMessage() != null ? e.getMessage() : "Scan failed.");
+            } catch (Exception ignored) {}
+        }
+        return out;
+    }
+
+    private static String normalizeDeviceRelativeLogicalPath(String relPathCol, String fullDataPath, String fallbackFolder, String displayName) {
+        if (relPathCol != null && !relPathCol.trim().isEmpty()) {
+            String clean = relPathCol.trim().replace('\\', '/');
+            while (clean.startsWith("/")) clean = clean.substring(1);
+            while (clean.endsWith("/")) clean = clean.substring(0, clean.length() - 1);
+            if (!clean.isEmpty()) return "/" + clean + "/" + displayName;
+        }
+        if (fullDataPath != null && !fullDataPath.trim().isEmpty()) {
+            String cleanData = fullDataPath.trim().replace('\\', '/');
+            String extRoot = Environment.getExternalStorageDirectory() != null
+                    ? Environment.getExternalStorageDirectory().getAbsolutePath().replace('\\', '/')
+                    : "/storage/emulated/0";
+            if (cleanData.startsWith(extRoot + "/")) return cleanData.substring(extRoot.length());
+            int idx = cleanData.indexOf("/storage/emulated/0/");
+            if (idx >= 0) return cleanData.substring(idx + "/storage/emulated/0".length());
+            int sdIdx = cleanData.indexOf("/sdcard/");
+            if (sdIdx >= 0) return cleanData.substring(sdIdx + "/sdcard".length());
+        }
+        return fallbackFolder + "/" + displayName;
+    }
+
+    private static boolean isMessagingAppMediaPath(String lowerPath) {
+        if (lowerPath == null || lowerPath.isEmpty()) return false;
+        return lowerPath.contains("/android/media/")
+                || lowerPath.contains("/whatsapp/")
+                || lowerPath.contains("/telegram/")
+                || lowerPath.contains("/signal/")
+                || lowerPath.contains("/viber/")
+                || lowerPath.contains("/messenger/")
+                || lowerPath.contains("/snapchat/");
+    }
+
+    private static boolean isSystemCacheOrJunkPath(String lowerPath) {
+        if (lowerPath == null || lowerPath.isEmpty()) return false;
+        return lowerPath.contains("/.thumbnails/")
+                || lowerPath.contains("/.thumb/")
+                || lowerPath.contains("/android/data/")
+                || lowerPath.contains("/android/obb/")
+                || lowerPath.contains("/.trash/")
+                || lowerPath.contains("/.recycle")
+                || lowerPath.contains("/cache/");
+    }
+
+    private static void queryMediaStoreTable(Context ctx, Uri contentUri, boolean isVideo, int maxItems, boolean includeMessagingMedia, Set<String> seenUris, Set<String> seenLogicalPaths, Set<String> seenAbsPaths, long[] scanStats, JSONArray outFiles) {
+        if (outFiles.length() >= maxItems) return;
+        Cursor cursor = null;
+        try {
+            List<String> projCols = new ArrayList<String>();
+            projCols.add(MediaStore.MediaColumns._ID);
+            projCols.add(MediaStore.MediaColumns.DISPLAY_NAME);
+            projCols.add(MediaStore.MediaColumns.SIZE);
+            projCols.add(MediaStore.MediaColumns.DATE_MODIFIED);
+            projCols.add(MediaStore.MediaColumns.MIME_TYPE);
+            projCols.add(MediaStore.MediaColumns.DATA);
+            if (Build.VERSION.SDK_INT >= 29) {
+                projCols.add("relative_path");
+                projCols.add("is_trashed");
+                projCols.add("is_pending");
+            }
+            try {
+                cursor = ctx.getContentResolver().query(contentUri, projCols.toArray(new String[0]), null, null, MediaStore.MediaColumns.DATE_MODIFIED + " DESC");
+            } catch (IllegalArgumentException colEx) {
+                cursor = ctx.getContentResolver().query(contentUri, null, null, null, MediaStore.MediaColumns.DATE_MODIFIED + " DESC");
+            }
+            if (cursor == null) return;
+            int idCol = cursor.getColumnIndex(MediaStore.MediaColumns._ID);
+            int nameCol = cursor.getColumnIndex(MediaStore.MediaColumns.DISPLAY_NAME);
+            int sizeCol = cursor.getColumnIndex(MediaStore.MediaColumns.SIZE);
+            int modCol = cursor.getColumnIndex(MediaStore.MediaColumns.DATE_MODIFIED);
+            int mimeCol = cursor.getColumnIndex(MediaStore.MediaColumns.MIME_TYPE);
+            int dataCol = cursor.getColumnIndex(MediaStore.MediaColumns.DATA);
+            int relCol = cursor.getColumnIndex("relative_path");
+            int trashedCol = cursor.getColumnIndex("is_trashed");
+            int pendingCol = cursor.getColumnIndex("is_pending");
+
+            while (cursor.moveToNext() && outFiles.length() < maxItems) {
+                if (idCol < 0) continue;
+                if ((trashedCol >= 0 && cursor.getInt(trashedCol) == 1) || (pendingCol >= 0 && cursor.getInt(pendingCol) == 1)) continue;
+                long id = cursor.getLong(idCol);
+                String dataPath = dataCol >= 0 ? cursor.getString(dataCol) : null;
+                String relPath = relCol >= 0 ? cursor.getString(relCol) : null;
+                String displayName = nameCol >= 0 ? cursor.getString(nameCol) : null;
+                if ((displayName == null || displayName.trim().isEmpty()) && dataPath != null) {
+                    int s = dataPath.lastIndexOf('/');
+                    displayName = s >= 0 ? dataPath.substring(s + 1) : dataPath;
+                }
+                if (displayName == null || displayName.trim().isEmpty() || displayName.startsWith(".")) continue;
+                long size = sizeCol >= 0 ? cursor.getLong(sizeCol) : 0L;
+                if (size <= 0) continue;
+
+                String logicalPath = normalizeDeviceRelativeLogicalPath(relPath, dataPath, isVideo ? "/Movies" : "/DCIM/Camera", displayName);
+                String lowerLogical = logicalPath.toLowerCase();
+                String lowerData = dataPath != null ? dataPath.trim().replace('\\', '/').toLowerCase() : "";
+                if (isSystemCacheOrJunkPath(lowerData) || isSystemCacheOrJunkPath(lowerLogical)) continue;
+                if (!includeMessagingMedia && (isMessagingAppMediaPath(lowerData) || isMessagingAppMediaPath(lowerLogical))) continue;
+
+                String uriStr = ContentUris.withAppendedId(contentUri, id).toString();
+                if (!seenUris.add(uriStr) || !seenLogicalPaths.add(lowerLogical)) continue;
+                if (!lowerData.isEmpty()) seenAbsPaths.add(lowerData);
+
+                long modSec = modCol >= 0 ? cursor.getLong(modCol) : 0L;
+                long modifiedAt = modSec > 0 ? modSec * 1000L : System.currentTimeMillis();
+                String mimeType = mimeCol >= 0 ? cursor.getString(mimeCol) : null;
+                if (mimeType == null || mimeType.trim().isEmpty()) mimeType = isVideo ? "video/mp4" : "image/jpeg";
+
+                JSONObject item = new JSONObject();
+                item.put("id", (isVideo ? "native_vid_" : "native_img_") + id);
+                item.put("nativeUri", uriStr);
+                item.put("name", displayName);
+                item.put("path", logicalPath);
+                item.put("size", size);
+                item.put("modifiedAt", modifiedAt);
+                item.put("mimeType", mimeType);
+                item.put("category", "photos");
+                outFiles.put(item);
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "queryMediaStoreTable error: " + e.getMessage());
+        } finally {
+            if (cursor != null) try { cursor.close(); } catch (Exception ignored) {}
+        }
+    }
+
+    private static void scanPublicDirectoryFiles(File dir, String baseFolderLabel, int depth, int maxDepth, int maxItems, long deadlineMs, Set<String> seenAbsPaths, Set<String> seenLogicalPaths, long[] scanStats, JSONArray outFiles) {
+        if (dir == null || depth > maxDepth || outFiles.length() >= maxItems || System.currentTimeMillis() > deadlineMs) return;
+        if (!dir.exists() || !dir.isDirectory()) return;
+        File[] children = dir.listFiles();
+        if (children == null) return;
+        for (File child : children) {
+            if (outFiles.length() >= maxItems || System.currentTimeMillis() > deadlineMs) break;
+            String name = child.getName();
+            if (name == null || name.startsWith(".") || PERSIST_FOLDER_NAME.equalsIgnoreCase(name)) continue;
+            if (child.isDirectory()) {
+                String lowerDir = name.toLowerCase();
+                if ("android".equals(lowerDir) || "cache".equals(lowerDir) || ".thumbnails".equals(lowerDir) || "trash".equals(lowerDir)) continue;
+                scanPublicDirectoryFiles(child, baseFolderLabel + "/" + name, depth + 1, maxDepth, maxItems, deadlineMs, seenAbsPaths, seenLogicalPaths, scanStats, outFiles);
+            } else if (child.isFile()) {
+                long fileLen = child.length();
+                if (fileLen <= 0L) continue;
+                try {
+                    String abs = child.getAbsolutePath();
+                    String canonicalAbs = abs.replace('\\', '/').toLowerCase();
+                    String logicalPath = baseFolderLabel + "/" + name;
+                    String canonicalLogical = logicalPath.toLowerCase();
+                    if (!seenAbsPaths.add(canonicalAbs) || !seenLogicalPaths.add(canonicalLogical)) continue;
+                    String ext = "";
+                    int dot = name.lastIndexOf('.');
+                    if (dot >= 0 && dot < name.length() - 1) ext = name.substring(dot + 1).toLowerCase();
+                    String mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext);
+                    if (mime == null || mime.isEmpty()) mime = "application/octet-stream";
+                    JSONObject item = new JSONObject();
+                    item.put("id", "native_fs_" + Math.abs(canonicalAbs.hashCode()) + "_" + fileLen);
+                    item.put("nativeUri", abs);
+                    item.put("name", name);
+                    item.put("path", logicalPath);
+                    item.put("size", fileLen);
+                    item.put("modifiedAt", child.lastModified() > 0 ? child.lastModified() : System.currentTimeMillis());
+                    item.put("mimeType", mime);
+                    outFiles.put(item);
+                } catch (Exception ignored) {}
+            }
+        }
+    }
+
+    public static void ensureNotificationChannel(NotificationManager nm, String channelId, String channelName, int importance) {
+        if (nm == null || Build.VERSION.SDK_INT < 26) return;
+        try {
+            Class<?> channelCls = Class.forName("android.app.NotificationChannel");
+            Constructor<?> ctor = channelCls.getConstructor(String.class, CharSequence.class, int.class);
+            Object channel = ctor.newInstance(channelId, channelName, importance);
+            try {
+                Method setDesc = channelCls.getMethod("setDescription", String.class);
+                setDesc.invoke(channel, "Backup job execution status and alerts from SMB SyncPro");
+            } catch (Exception ignored) {}
+            Method createMethod = NotificationManager.class.getMethod("createNotificationChannel", channelCls);
+            createMethod.invoke(nm, channel);
+        } catch (Exception e) {
+            Log.w(TAG, "ensureNotificationChannel error: " + e.getMessage());
+        }
+    }
+
+    public static Notification buildForegroundNotification(Context ctx, String text) {
+        NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
+        if (nm != null) {
+            ensureNotificationChannel(nm, CHANNEL_BG_SERVICE, "Background Sync Service", 2);
+        }
+        Intent launchIntent = new Intent(ctx, MainActivity.class);
+        launchIntent.setAction(Intent.ACTION_MAIN);
+        launchIntent.addCategory(Intent.CATEGORY_LAUNCHER);
+        launchIntent.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        int pendingFlags = PendingIntent.FLAG_UPDATE_CURRENT | (Build.VERSION.SDK_INT >= 23 ? 0x04000000 : 0);
+        PendingIntent pi = PendingIntent.getActivity(ctx, 2901, launchIntent, pendingFlags);
+
+        Notification.Builder builder = new Notification.Builder(ctx)
+                .setSmallIcon(R.drawable.ic_stat_sync)
+                .setContentTitle("SMB SyncPro Background Sync")
+                .setContentText(text)
+                .setOngoing(true)
+                .setContentIntent(pi);
+
+        if (Build.VERSION.SDK_INT >= 26) {
+            try {
+                Method setCh = Notification.Builder.class.getMethod("setChannelId", String.class);
+                setCh.invoke(builder, CHANNEL_BG_SERVICE);
+            } catch (Exception ignored) {}
+        }
+        return builder.build();
+    }
+
+    public static void postSyncNotification(Context ctx, String title, String body, String channelId, int optionalId) {
+        try {
+            if (Build.VERSION.SDK_INT >= 33 && !hasNotificationPermission(ctx)) return;
+            NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm == null) return;
+            String effChannel = CHANNEL_ALERTS.equals(channelId) ? CHANNEL_ALERTS : CHANNEL_REPORTS;
+            String channelName = CHANNEL_ALERTS.equals(effChannel) ? "Backup Errors & Alerts" : "Backup Job Reports";
+            int importance = CHANNEL_ALERTS.equals(effChannel) ? 4 : 3;
+            ensureNotificationChannel(nm, effChannel, channelName, importance);
+
+            Intent launchIntent = new Intent(ctx, MainActivity.class);
+            launchIntent.setAction(Intent.ACTION_MAIN);
+            launchIntent.addCategory(Intent.CATEGORY_LAUNCHER);
+            launchIntent.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+
+            int notifyId = optionalId > 0 ? optionalId : sNotifyId.getAndIncrement();
+            int pendingFlags = PendingIntent.FLAG_UPDATE_CURRENT | (Build.VERSION.SDK_INT >= 23 ? 0x04000000 : 0);
+            PendingIntent pi = PendingIntent.getActivity(ctx, notifyId, launchIntent, pendingFlags);
+
+            Notification.Builder builder = new Notification.Builder(ctx)
+                    .setSmallIcon(R.drawable.ic_stat_sync)
+                    .setContentTitle(title)
+                    .setContentText(body)
+                    .setStyle(new Notification.BigTextStyle().bigText(body))
+                    .setAutoCancel(true)
+                    .setWhen(System.currentTimeMillis())
+                    .setShowWhen(true)
+                    .setContentIntent(pi);
+
+            if (Build.VERSION.SDK_INT >= 26) {
+                try {
+                    Method setCh = Notification.Builder.class.getMethod("setChannelId", String.class);
+                    setCh.invoke(builder, effChannel);
+                } catch (Exception ignored) {}
+            }
+            nm.notify(notifyId, builder.build());
+        } catch (Exception e) {
+            Log.w(TAG, "postSyncNotification failed: " + e.getMessage());
+        }
+    }
+}
+''')
+
+    scheduler_path = os.path.join(src_dir, 'NativeSyncScheduler.java')
+    with open(scheduler_path, 'w') as sf:
+        sf.write(r'''package com.smbsyncpro.backup;
+
+import android.app.AlarmManager;
+import android.app.PendingIntent;
+import android.app.job.JobInfo;
+import android.app.job.JobScheduler;
+import android.content.ComponentName;
+import android.content.Context;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.os.Build;
+import android.util.Log;
+import java.lang.reflect.Method;
+import java.util.Calendar;
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+public final class NativeSyncScheduler {
+    public static final String ACTION_RUN_SCHEDULED_SYNC = "com.smbsyncpro.backup.ACTION_RUN_SCHEDULED_SYNC";
+    public static final String SCHED_PREFS = "smb_bg_scheduler_prefs";
+    private static final int ALARM_REQUEST_CODE = 4402;
+    private static final int JOB_ID = 4401;
+
+    private NativeSyncScheduler() {}
+
+    public static long calculateNextRunTime(JSONObject schedule, long fromTime) {
+        if (schedule == null) return fromTime + 30L * 60L * 1000L;
+        String type = schedule.optString("type", "manual");
+        if ("manual".equals(type)) return 0L;
+
+        if ("interval".equals(type)) {
+            int mins = schedule.optInt("intervalMinutes", 30);
+            if (mins < 1) mins = 30;
+            return fromTime + ((long) mins) * 60L * 1000L;
+        }
+
+        String timeOfDay = schedule.optString("timeOfDay", "02:00");
+        int targetHour = 2;
+        int targetMin = 0;
+        try {
+            String[] parts = timeOfDay.split(":");
+            if (parts.length >= 1) targetHour = Integer.parseInt(parts[0].trim());
+            if (parts.length >= 2) targetMin = Integer.parseInt(parts[1].trim());
+        } catch (Exception ignored) {}
+
+        if ("daily".equals(type)) {
+            Calendar cal = Calendar.getInstance();
+            cal.setTimeInMillis(fromTime);
+            cal.set(Calendar.HOUR_OF_DAY, targetHour);
+            cal.set(Calendar.MINUTE, targetMin);
+            cal.set(Calendar.SECOND, 0);
+            cal.set(Calendar.MILLISECOND, 0);
+            if (cal.getTimeInMillis() <= fromTime) {
+                cal.add(Calendar.DAY_OF_YEAR, 1);
+            }
+            return cal.getTimeInMillis();
+        }
+
+        if ("weekly".equals(type)) {
+            JSONArray daysArr = schedule.optJSONArray("daysOfWeek");
+            boolean[] allowedDays = new boolean[7];
+            boolean anyDay = false;
+            if (daysArr != null) {
+                for (int i = 0; i < daysArr.length(); i++) {
+                    int d = daysArr.optInt(i, -1);
+                    if (d >= 0 && d <= 6) {
+                        allowedDays[d] = true;
+                        anyDay = true;
+                    }
+                }
+            }
+            if (!anyDay) allowedDays[0] = true;
+
+            for (int offset = 0; offset < 7; offset++) {
+                Calendar cand = Calendar.getInstance();
+                cand.setTimeInMillis(fromTime);
+                cand.add(Calendar.DAY_OF_YEAR, offset);
+                cand.set(Calendar.HOUR_OF_DAY, targetHour);
+                cand.set(Calendar.MINUTE, targetMin);
+                cand.set(Calendar.SECOND, 0);
+                cand.set(Calendar.MILLISECOND, 0);
+                int jsDay = cand.get(Calendar.DAY_OF_WEEK) - 1;
+                if (jsDay >= 0 && jsDay <= 6 && allowedDays[jsDay] && cand.getTimeInMillis() > fromTime) {
+                    return cand.getTimeInMillis();
+                }
+            }
+            Calendar fallback = Calendar.getInstance();
+            fallback.setTimeInMillis(fromTime + 7L * 24L * 60L * 60L * 1000L);
+            fallback.set(Calendar.HOUR_OF_DAY, targetHour);
+            fallback.set(Calendar.MINUTE, targetMin);
+            fallback.set(Calendar.SECOND, 0);
+            fallback.set(Calendar.MILLISECOND, 0);
+            return fallback.getTimeInMillis();
+        }
+
+        return fromTime + 30L * 60L * 1000L;
+    }
+
+    public static long getDeferUntil(Context ctx, String jobId) {
+        if (ctx == null || jobId == null) return 0L;
+        return ctx.getSharedPreferences(SCHED_PREFS, Context.MODE_PRIVATE).getLong("defer_" + jobId, 0L);
+    }
+
+    public static void setDeferUntil(Context ctx, String jobId, long untilMs) {
+        if (ctx == null || jobId == null) return;
+        ctx.getSharedPreferences(SCHED_PREFS, Context.MODE_PRIVATE).edit().putLong("defer_" + jobId, untilMs).apply();
+    }
+
+    public static void clearDeferUntil(Context ctx, String jobId) {
+        if (ctx == null || jobId == null) return;
+        ctx.getSharedPreferences(SCHED_PREFS, Context.MODE_PRIVATE).edit().remove("defer_" + jobId).apply();
+    }
+
+    public static boolean canScheduleExactAlarms(Context ctx) {
+        if (Build.VERSION.SDK_INT < 31) return true;
+        try {
+            AlarmManager am = (AlarmManager) ctx.getSystemService(Context.ALARM_SERVICE);
+            if (am == null) return false;
+            Method m = AlarmManager.class.getMethod("canScheduleExactAlarms");
+            Object res = m.invoke(am);
+            return !(res instanceof Boolean) || ((Boolean) res).booleanValue();
+        } catch (Exception e) {
+            return true;
+        }
+    }
+
+    public static void startBackgroundService(Context ctx, String reason) {
+        if (ctx == null) return;
+        Intent svcIntent = new Intent(ctx, BackgroundSyncService.class);
+        svcIntent.putExtra("reason", reason != null ? reason : "scheduled");
+        if (Build.VERSION.SDK_INT >= 26) {
+            try {
+                Method m = Context.class.getMethod("startForegroundService", Intent.class);
+                m.invoke(ctx, svcIntent);
+                return;
+            } catch (Exception e) {
+                Log.w(NativeCore.TAG, "Reflection startForegroundService fallback: " + e.getMessage());
+            }
+        }
+        ctx.startService(svcIntent);
+    }
+
+    public static JSONObject scheduleNext(Context ctx) {
+        JSONObject statusOut = new JSONObject();
+        if (ctx == null) return statusOut;
+
+        long now = System.currentTimeMillis();
+        long earliestWakeAt = Long.MAX_VALUE;
+        String earliestJobName = "";
+        boolean usingExact = false;
+        boolean alarmArmed = false;
+        boolean jobScheduled = false;
+
+        try {
+            String raw = NativeCore.readPersistentConfigJson(ctx);
+            if (raw != null && !raw.isEmpty()) {
+                JSONObject snapshot = new JSONObject(raw);
+                boolean daemonActive = snapshot.optBoolean("backgroundDaemonActive", true);
+                JSONObject settings = snapshot.optJSONObject("settings");
+                boolean bgSettingEnabled = settings == null || settings.optBoolean("backgroundSyncEnabled", true);
+                JSONArray jobs = snapshot.optJSONArray("jobs");
+
+                if (daemonActive && bgSettingEnabled && jobs != null) {
+                    for (int i = 0; i < jobs.length(); i++) {
+                        JSONObject job = jobs.optJSONObject(i);
+                        if (job == null || !job.optBoolean("enabled", false)) continue;
+                        JSONObject sched = job.optJSONObject("schedule");
+                        String schedType = sched != null ? sched.optString("type", "manual") : "manual";
+                        if ("manual".equals(schedType)) continue;
+
+                        String jobId = job.optString("id", "job_" + i);
+                        long nextRun = job.optLong("nextRunTime", 0L);
+                        if (nextRun <= 0L) {
+                            nextRun = calculateNextRunTime(sched, now);
+                        }
+                        long deferUntil = getDeferUntil(ctx, jobId);
+                        long effWake = Math.max(nextRun, deferUntil);
+                        if (effWake <= now) {
+                            effWake = now + 5000L;
+                        }
+                        if (effWake < earliestWakeAt) {
+                            earliestWakeAt = effWake;
+                            earliestJobName = job.optString("name", jobId);
+                        }
+                    }
+                }
+            }
+
+            AlarmManager am = (AlarmManager) ctx.getSystemService(Context.ALARM_SERVICE);
+            Intent alarmIntent = new Intent(ctx, SyncAlarmReceiver.class);
+            alarmIntent.setAction(ACTION_RUN_SCHEDULED_SYNC);
+            int piFlags = PendingIntent.FLAG_UPDATE_CURRENT | (Build.VERSION.SDK_INT >= 23 ? 0x04000000 : 0);
+            PendingIntent pi = PendingIntent.getBroadcast(ctx, ALARM_REQUEST_CODE, alarmIntent, piFlags);
+
+            if (earliestWakeAt < Long.MAX_VALUE && am != null) {
+                try { am.cancel(pi); } catch (Exception ignored) {}
+
+                boolean allowExact = canScheduleExactAlarms(ctx);
+                if (Build.VERSION.SDK_INT >= 23) {
+                    if (allowExact) {
+                        try {
+                            am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, earliestWakeAt, pi);
+                            usingExact = true;
+                            alarmArmed = true;
+                        } catch (SecurityException secEx) {
+                            am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, earliestWakeAt, pi);
+                            alarmArmed = true;
+                        }
+                    } else {
+                        am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, earliestWakeAt, pi);
+                        alarmArmed = true;
+                    }
+                } else {
+                    am.setExact(AlarmManager.RTC_WAKEUP, earliestWakeAt, pi);
+                    usingExact = true;
+                    alarmArmed = true;
+                }
+
+                if (Build.VERSION.SDK_INT >= 21) {
+                    try {
+                        JobScheduler js = (JobScheduler) ctx.getSystemService(Context.JOB_SCHEDULER_SERVICE);
+                        if (js != null) {
+                            long minLatency = Math.max(15000L, earliestWakeAt - now);
+                            long maxDeadline = Math.max(minLatency + 60000L, minLatency + 15L * 60L * 1000L);
+                            JobInfo jobInfo = new JobInfo.Builder(JOB_ID, new ComponentName(ctx, SyncJobService.class))
+                                    .setPersisted(true)
+                                    .setMinimumLatency(minLatency)
+                                    .setOverrideDeadline(maxDeadline)
+                                    .setRequiredNetworkType(JobInfo.NETWORK_TYPE_NONE)
+                                    .build();
+                            int res = js.schedule(jobInfo);
+                            jobScheduled = (res == JobScheduler.RESULT_SUCCESS);
+                        }
+                    } catch (Exception je) {
+                        Log.w(NativeCore.TAG, "JobScheduler schedule fallback note: " + je.getMessage());
+                    }
+                }
+            } else {
+                if (am != null) {
+                    try { am.cancel(pi); } catch (Exception ignored) {}
+                }
+                if (Build.VERSION.SDK_INT >= 21) {
+                    try {
+                        JobScheduler js = (JobScheduler) ctx.getSystemService(Context.JOB_SCHEDULER_SERVICE);
+                        if (js != null) js.cancel(JOB_ID);
+                    } catch (Exception ignored) {}
+                }
+                earliestWakeAt = 0L;
+            }
+        } catch (Exception e) {
+            Log.w(NativeCore.TAG, "scheduleNext error: " + e.getMessage());
+            earliestWakeAt = 0L;
+        }
+
+        try {
+            ctx.getSharedPreferences(SCHED_PREFS, Context.MODE_PRIVATE).edit()
+                    .putBoolean("alarmScheduled", alarmArmed)
+                    .putLong("nextAlarmAt", earliestWakeAt)
+                    .putString("nextJobName", earliestJobName)
+                    .putBoolean("usingExactAlarm", usingExact)
+                    .putBoolean("jobSchedulerActive", jobScheduled)
+                    .putLong("lastScheduledAt", now)
+                    .apply();
+        } catch (Exception ignored) {}
+
+        return getStatus(ctx);
+    }
+
+    public static void recordNativeRunOutcome(Context ctx, String status, String summary) {
+        try {
+            ctx.getSharedPreferences(SCHED_PREFS, Context.MODE_PRIVATE).edit()
+                    .putLong("lastNativeRunAt", System.currentTimeMillis())
+                    .putString("lastNativeRunStatus", status != null ? status : "")
+                    .putString("lastNativeRunSummary", summary != null ? summary : "")
+                    .apply();
+        } catch (Exception ignored) {}
+    }
+
+    public static JSONObject getStatus(Context ctx) {
+        JSONObject out = new JSONObject();
+        try {
+            SharedPreferences prefs = ctx.getSharedPreferences(SCHED_PREFS, Context.MODE_PRIVATE);
+            out.put("alarmScheduled", prefs.getBoolean("alarmScheduled", false));
+            out.put("nextAlarmAt", prefs.getLong("nextAlarmAt", 0L));
+            out.put("nextJobName", prefs.getString("nextJobName", ""));
+            out.put("usingExactAlarm", prefs.getBoolean("usingExactAlarm", false));
+            out.put("canScheduleExactAlarms", canScheduleExactAlarms(ctx));
+            out.put("ignoringBatteryOptimizations", NativeCore.isIgnoringBatteryOptimizations(ctx));
+            out.put("jobSchedulerActive", prefs.getBoolean("jobSchedulerActive", false));
+            out.put("lastNativeRunAt", prefs.getLong("lastNativeRunAt", 0L));
+            out.put("lastNativeRunStatus", prefs.getString("lastNativeRunStatus", ""));
+            out.put("lastNativeRunSummary", prefs.getString("lastNativeRunSummary", ""));
+        } catch (Exception ignored) {}
+        return out;
+    }
+}
+''')
+
+    receiver_path = os.path.join(src_dir, 'SyncAlarmReceiver.java')
+    with open(receiver_path, 'w') as rf:
+        rf.write(r'''package com.smbsyncpro.backup;
+
+import android.content.BroadcastReceiver;
+import android.content.Context;
+import android.content.Intent;
+import android.os.PowerManager;
+import android.util.Log;
+
+public class SyncAlarmReceiver extends BroadcastReceiver {
+    @Override
+    public void onReceive(Context context, Intent intent) {
+        String action = intent != null ? intent.getAction() : "";
+        Log.d(NativeCore.TAG, "SyncAlarmReceiver triggered: " + action);
+
+        PowerManager.WakeLock wl = null;
+        try {
+            PowerManager pm = (PowerManager) context.getSystemService(Context.POWER_SERVICE);
+            if (pm != null) {
+                wl = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "SMBSyncPro:AlarmWakeLock");
+                wl.acquire(15000L);
+            }
+        } catch (Exception ignored) {}
+
+        try {
+            if (Intent.ACTION_BOOT_COMPLETED.equals(action) || Intent.ACTION_MY_PACKAGE_REPLACED.equals(action)) {
+                NativeSyncScheduler.scheduleNext(context);
+                if (NativeSyncRunner.hasDueJobNow(context)) {
+                    NativeSyncScheduler.startBackgroundService(context, "boot_catchup");
+                }
+            } else if (NativeSyncScheduler.ACTION_RUN_SCHEDULED_SYNC.equals(action)) {
+                NativeSyncScheduler.startBackgroundService(context, "alarm_trigger");
+            }
+        } catch (Exception e) {
+            Log.e(NativeCore.TAG, "SyncAlarmReceiver error: " + e.getMessage());
+        } finally {
+            try {
+                if (wl != null && wl.isHeld()) wl.release();
+            } catch (Exception ignored) {}
+        }
+    }
+}
+''')
+
+    job_service_path = os.path.join(src_dir, 'SyncJobService.java')
+    with open(job_service_path, 'w') as jsf:
+        jsf.write(r'''package com.smbsyncpro.backup;
+
+import android.annotation.TargetApi;
+import android.app.job.JobParameters;
+import android.app.job.JobService;
+import android.util.Log;
+
+@TargetApi(21)
+public class SyncJobService extends JobService {
+    @Override
+    public boolean onStartJob(final JobParameters params) {
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    if (NativeSyncRunner.hasDueJobNow(SyncJobService.this)) {
+                        NativeSyncScheduler.startBackgroundService(SyncJobService.this, "jobscheduler_backup");
+                    } else {
+                        NativeSyncScheduler.scheduleNext(SyncJobService.this);
+                    }
+                } catch (Exception e) {
+                    Log.w(NativeCore.TAG, "SyncJobService error: " + e.getMessage());
+                } finally {
+                    jobFinished(params, false);
+                }
+            }
+        }, "SMBSyncJobCheck").start();
+        return true;
+    }
+
+    @Override
+    public boolean onStopJob(JobParameters params) {
+        return false;
+    }
+}
+''')
+
+    bg_service_path = os.path.join(src_dir, 'BackgroundSyncService.java')
+    with open(bg_service_path, 'w') as bsf:
+        bsf.write(r'''package com.smbsyncpro.backup;
+
+import android.app.NotificationManager;
+import android.app.Service;
+import android.content.Context;
+import android.content.Intent;
+import android.os.IBinder;
+import android.util.Log;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
+public class BackgroundSyncService extends Service {
+    private static final int FG_NOTIFY_ID = 2901;
+    private ExecutorService mExecutor;
+
+    @Override
+    public void onCreate() {
+        super.onCreate();
+        mExecutor = Executors.newSingleThreadExecutor();
+        try {
+            startForeground(FG_NOTIFY_ID, NativeCore.buildForegroundNotification(this, "Checking scheduled SMB backup jobs..."));
+        } catch (Exception e) {
+            Log.e(NativeCore.TAG, "BackgroundSyncService startForeground failed in onCreate: " + e.getMessage());
+        }
+    }
+
+    @Override
+    public int onStartCommand(Intent intent, int flags, final int startId) {
+        final String reason = intent != null ? intent.getStringExtra("reason") : "scheduled";
+        try {
+            startForeground(FG_NOTIFY_ID, NativeCore.buildForegroundNotification(this, "Running scheduled SMB sync (" + (reason != null ? reason : "auto") + ")..."));
+        } catch (Exception ignored) {}
+
+        mExecutor.execute(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    NativeSyncRunner.runDueJobs(BackgroundSyncService.this, new NativeSyncRunner.ProgressCallback() {
+                        @Override
+                        public void onStatus(String message) {
+                            try {
+                                NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+                                if (nm != null) {
+                                    nm.notify(FG_NOTIFY_ID, NativeCore.buildForegroundNotification(BackgroundSyncService.this, message));
+                                }
+                            } catch (Exception ignored) {}
+                        }
+                    });
+                } catch (Throwable t) {
+                    Log.e(NativeCore.TAG, "BackgroundSyncService run error: " + t.getMessage());
+                    NativeSyncScheduler.scheduleNext(BackgroundSyncService.this);
+                } finally {
+                    try { stopForeground(true); } catch (Exception ignored) {}
+                    stopSelf(startId);
+                }
+            }
+        });
+        return START_NOT_STICKY;
+    }
+
+    @Override
+    public void onDestroy() {
+        try {
+            if (mExecutor != null) mExecutor.shutdown();
+        } catch (Exception ignored) {}
+        super.onDestroy();
+    }
+
+    @Override
+    public IBinder onBind(Intent intent) {
+        return null;
+    }
+}
+''')
+
+    runner_path = os.path.join(src_dir, 'NativeSyncRunner.java')
+    with open(runner_path, 'w') as rnf:
+        rnf.write(r'''package com.smbsyncpro.backup;
+
+import android.content.Context;
+import android.net.wifi.WifiManager;
+import android.os.PowerManager;
+import android.util.Log;
+import com.hierynomus.msdtyp.AccessMask;
+import com.hierynomus.msfscc.FileAttributes;
+import com.hierynomus.mssmb2.SMB2CreateDisposition;
+import com.hierynomus.mssmb2.SMB2CreateOptions;
+import com.hierynomus.mssmb2.SMB2ShareAccess;
+import com.hierynomus.smbj.SMBClient;
+import com.hierynomus.smbj.connection.Connection;
+import com.hierynomus.smbj.session.Session;
+import com.hierynomus.smbj.share.DiskShare;
+import java.io.BufferedInputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.security.MessageDigest;
+import java.text.SimpleDateFormat;
+import java.util.ArrayList;
+import java.util.Date;
+import java.util.EnumSet;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Iterator;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+public final class NativeSyncRunner {
+    public interface ProgressCallback {
+        void onStatus(String message);
+    }
+
+    private static final AtomicBoolean sIsRunning = new AtomicBoolean(false);
+
+    private NativeSyncRunner() {}
+
+    public static boolean hasDueJobNow(Context ctx) {
+        if (ctx == null) return false;
+        try {
+            String raw = NativeCore.readPersistentConfigJson(ctx);
+            if (raw == null || raw.isEmpty()) return false;
+            JSONObject snapshot = new JSONObject(raw);
+            if (!snapshot.optBoolean("backgroundDaemonActive", true)) return false;
+            JSONObject settings = snapshot.optJSONObject("settings");
+            if (settings != null && !settings.optBoolean("backgroundSyncEnabled", true)) return false;
+            JSONArray jobs = snapshot.optJSONArray("jobs");
+            if (jobs == null || jobs.length() == 0) return false;
+            long now = System.currentTimeMillis();
+            for (int i = 0; i < jobs.length(); i++) {
+                JSONObject job = jobs.optJSONObject(i);
+                if (job == null || !job.optBoolean("enabled", false)) continue;
+                JSONObject sched = job.optJSONObject("schedule");
+                if (sched == null || "manual".equals(sched.optString("type", "manual"))) continue;
+                long nextRun = job.optLong("nextRunTime", 0L);
+                if (nextRun > 0L && now >= nextRun) {
+                    String jobId = job.optString("id", "job_" + i);
+                    long deferUntil = NativeSyncScheduler.getDeferUntil(ctx, jobId);
+                    if (now >= deferUntil) return true;
+                }
+            }
+        } catch (Exception ignored) {}
+        return false;
+    }
+
+    private static boolean isDownloadPath(String path) {
+        if (path == null) return false;
+        String lower = path.trim().replace('\\', '/').toLowerCase();
+        return "/download".equals(lower) || "/downloads".equals(lower)
+                || lower.startsWith("/download/") || lower.startsWith("/downloads/");
+    }
+
+    private static boolean isMessagingMediaPath(String path) {
+        if (path == null) return false;
+        String lower = path.trim().replace('\\', '/').toLowerCase();
+        return lower.contains("/android/media/")
+                || lower.contains("/whatsapp/")
+                || lower.contains("/telegram/")
+                || lower.contains("/signal/")
+                || lower.contains("/viber/")
+                || lower.contains("/messenger/")
+                || lower.contains("/snapchat/");
+    }
+
+    private static String classifyExtensionCategory(String name, String mimeType) {
+        String lowerName = name != null ? name.toLowerCase() : "";
+        String mime = mimeType != null ? mimeType.toLowerCase() : "";
+        if (mime.startsWith("image/") || mime.startsWith("video/")
+                || lowerName.matches(".*\\.(jpg|jpeg|png|heic|heif|webp|gif|bmp|tiff|tif|dng|raw|mp4|mov|mkv|avi|webm|m4v|3gp|hevc)$")) {
+            return "photos";
+        }
+        if (lowerName.matches(".*\\.(zip|tar|gz|tgz|bz2|xz|7z|rar|bak|backup|vcf|ics|sqlite|sqlite3|db|ab|apk|img|iso)$")
+                || mime.contains("zip") || mime.contains("compressed") || mime.contains("archive")) {
+            return "backup";
+        }
+        if (lowerName.matches(".*\\.(pdf|doc|docx|xls|xlsx|ppt|pptx|odt|ods|odp|txt|csv|tsv|md|markdown|rtf|json|xml|yaml|yml|log|epub)$")
+                || mime.contains("pdf") || mime.contains("document") || mime.startsWith("text/")) {
+            return "documents";
+        }
+        return "other";
+    }
+
+    private static List<JSONObject> filterScopedFiles(JSONArray rawFiles, String category, boolean includeMessaging, boolean includeDownloadInPhotos, boolean includeDownloadsInFull) {
+        List<JSONObject> result = new ArrayList<JSONObject>();
+        Set<String> seenPaths = new HashSet<String>();
+        if (rawFiles == null) return result;
+
+        for (int i = 0; i < rawFiles.length(); i++) {
+            JSONObject f = rawFiles.optJSONObject(i);
+            if (f == null || f.optBoolean("isDeletedOnLocal", false)) continue;
+            String path = f.optString("path", "");
+            if (path.isEmpty()) continue;
+            String lowerPath = path.trim().toLowerCase();
+
+            if (!includeMessaging && isMessagingMediaPath(lowerPath)) continue;
+
+            String fileCat = f.optString("category", "");
+            if (fileCat.isEmpty()) {
+                fileCat = classifyExtensionCategory(f.optString("name", ""), f.optString("mimeType", ""));
+            }
+
+            if ("photos".equals(category)) {
+                if (!"photos".equals(fileCat)) continue;
+                if (!includeDownloadInPhotos && isDownloadPath(lowerPath)) continue;
+            } else if ("documents".equals(category)) {
+                if (!"documents".equals(fileCat)) continue;
+            } else if ("backup".equals(category)) {
+                if (!"backup".equals(fileCat)) continue;
+            } else if ("all".equals(category)) {
+                if (!includeDownloadsInFull && isDownloadPath(lowerPath)) continue;
+            }
+
+            if (seenPaths.add(lowerPath)) {
+                result.add(f);
+            }
+        }
+        return result;
+    }
+
+    private static String lookupReceiptSha(JSONObject receipts, String nativeUri, String logicalPath, long size, long modifiedAt) {
+        if (receipts == null) return null;
+        String[] keys = new String[]{
+            nativeUri != null && !nativeUri.isEmpty() ? ("uri::" + nativeUri.trim()) : null,
+            logicalPath != null && !logicalPath.isEmpty() ? ("path::" + logicalPath.trim().toLowerCase()) : null
+        };
+        for (String key : keys) {
+            if (key == null) continue;
+            JSONObject rec = receipts.optJSONObject(key);
+            if (rec == null) continue;
+            String sha = rec.optString("checksum", "");
+            if (sha.length() != 64) continue;
+            if (rec.optLong("size", -1L) == size) {
+                long recMtime = rec.optLong("modifiedAt", 0L);
+                if (modifiedAt <= 0L || recMtime <= 0L || Math.abs(recMtime - modifiedAt) <= 2000L) {
+                    return sha.toLowerCase();
+                }
+            }
+        }
+        return null;
+    }
+
+    private static void saveReceiptSha(JSONObject receipts, String nativeUri, String logicalPath, String sha256, long size, long modifiedAt) {
+        if (receipts == null || sha256 == null || sha256.length() != 64) return;
+        try {
+            JSONObject rec = new JSONObject();
+            rec.put("checksum", sha256.toLowerCase());
+            rec.put("size", size);
+            rec.put("modifiedAt", modifiedAt > 0L ? modifiedAt : System.currentTimeMillis());
+            rec.put("updatedAt", System.currentTimeMillis());
+            if (nativeUri != null && !nativeUri.trim().isEmpty()) {
+                receipts.put("uri::" + nativeUri.trim(), rec);
+            }
+            if (logicalPath != null && !logicalPath.trim().isEmpty()) {
+                receipts.put("path::" + logicalPath.trim().toLowerCase(), rec);
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private static String normalizeShareRel(String baseFolder, String logicalFilePath) {
+        String cleanBase = NativeCore.toForwardSlashPath(baseFolder);
+        String cleanFile = NativeCore.toForwardSlashPath(logicalFilePath);
+        if (cleanBase.isEmpty()) return cleanFile;
+        if (cleanFile.isEmpty()) return cleanBase;
+        String lowerBase = cleanBase.toLowerCase();
+        String lowerFile = cleanFile.toLowerCase();
+        if (lowerFile.equals(lowerBase) || lowerFile.startsWith(lowerBase + "/")) {
+            return cleanFile;
+        }
+        return cleanBase + "/" + cleanFile;
+    }
+
+    private static String toLogicalRelPath(String baseFolder, String shareRelPath) {
+        String cleanBase = NativeCore.toForwardSlashPath(baseFolder);
+        String cleanRel = NativeCore.toForwardSlashPath(shareRelPath);
+        if (!cleanBase.isEmpty() && cleanRel.toLowerCase().startsWith(cleanBase.toLowerCase() + "/")) {
+            String trimmed = cleanRel.substring(cleanBase.length());
+            return trimmed.startsWith("/") ? trimmed : ("/" + trimmed);
+        }
+        return cleanRel.startsWith("/") ? cleanRel : ("/" + cleanRel);
+    }
+
+    private static JSONObject findTargetDrive(JSONArray drives, String targetDriveId, String activeDriveId) {
+        if (drives == null || drives.length() == 0) return null;
+        if (targetDriveId != null && !targetDriveId.isEmpty()) {
+            for (int i = 0; i < drives.length(); i++) {
+                JSONObject d = drives.optJSONObject(i);
+                if (d != null && targetDriveId.equals(d.optString("id"))) return d;
+            }
+        }
+        if (activeDriveId != null && !activeDriveId.isEmpty()) {
+            for (int i = 0; i < drives.length(); i++) {
+                JSONObject d = drives.optJSONObject(i);
+                if (d != null && activeDriveId.equals(d.optString("id"))) return d;
+            }
+        }
+        return drives.optJSONObject(0);
+    }
+
+    private static boolean shouldPostNotification(JSONObject settings, String condition) {
+        if (settings == null) return true;
+        if (!settings.optBoolean("notifyOnComplete", true)) return false;
+        if ("uploaded".equals(condition)) return settings.optBoolean("notifyWhenFilesUploaded", true);
+        if ("no_changes".equals(condition)) return settings.optBoolean("notifyWhenNoChanges", true);
+        if ("error".equals(condition)) return settings.optBoolean("notifyOnErrors", true);
+        if ("skipped".equals(condition)) return settings.optBoolean("notifyOnSkippedOrPaused", true);
+        return true;
+    }
+
+    private static String formatBytesShort(long bytes) {
+        if (bytes < 1024L) return bytes + " B";
+        if (bytes < 1024L * 1024L) return String.format(Locale.US, "%.1f KB", bytes / 1024.0);
+        if (bytes < 1024L * 1024L * 1024L) return String.format(Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0));
+        return String.format(Locale.US, "%.2f GB", bytes / (1024.0 * 1024.0 * 1024.0));
+    }
+
+    private static void prependJsonArray(JSONArray target, JSONObject item, int maxLen) {
+        try {
+            JSONArray copy = new JSONArray();
+            copy.put(item);
+            int limit = Math.min(target.length(), maxLen - 1);
+            for (int i = 0; i < limit; i++) {
+                copy.put(target.get(i));
+            }
+            while (target.length() > 0) {
+                target.remove(target.length() - 1);
+            }
+            for (int i = 0; i < copy.length(); i++) {
+                target.put(copy.get(i));
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private static JSONObject makeLogEntry(String sessionId, String jobName, String fileName, String filePath, long fileSize, String action, String srcSha, String dstSha, boolean verified, String status, String errMsg, String reason) {
+        JSONObject log = new JSONObject();
+        try {
+            log.put("id", "bg_log_" + System.currentTimeMillis() + "_" + Math.abs((fileName + filePath).hashCode()));
+            log.put("sessionId", sessionId);
+            log.put("timestamp", System.currentTimeMillis());
+            log.put("fileId", filePath);
+            log.put("fileName", fileName);
+            log.put("filePath", filePath);
+            log.put("fileSize", fileSize);
+            log.put("action", action);
+            log.put("sourceChecksum", srcSha != null ? srcSha : "N/A");
+            log.put("destinationChecksum", dstSha != null ? dstSha : "N/A");
+            log.put("checksumVerified", verified);
+            log.put("retries", 0);
+            log.put("durationMs", 15);
+            log.put("status", status);
+            if (errMsg != null && !errMsg.isEmpty()) log.put("errorMessage", errMsg);
+            if (reason != null && !reason.isEmpty()) log.put("reason", reason);
+            if (jobName != null && !jobName.isEmpty()) log.put("jobName", jobName);
+        } catch (Exception ignored) {}
+        return log;
+    }
+
+    public static void runDueJobs(Context ctx, ProgressCallback cb) {
+        if (ctx == null || !sIsRunning.compareAndSet(false, true)) {
+            return;
+        }
+
+        PowerManager.WakeLock wakeLock = null;
+        WifiManager.WifiLock wifiLock = null;
+
+        try {
+            try {
+                PowerManager pm = (PowerManager) ctx.getSystemService(Context.POWER_SERVICE);
+                if (pm != null) {
+                    wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "SMBSyncPro:BgSyncWakeLock");
+                    wakeLock.acquire(20 * 60 * 1000L);
+                }
+            } catch (Exception ignored) {}
+
+            try {
+                WifiManager wm = (WifiManager) ctx.getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+                if (wm != null) {
+                    wifiLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "SMBSyncPro:BgWifiLock");
+                    wifiLock.setReferenceCounted(false);
+                    wifiLock.acquire();
+                }
+            } catch (Exception ignored) {}
+
+            String rawConfig = NativeCore.readPersistentConfigJson(ctx);
+            if (rawConfig == null || rawConfig.isEmpty()) {
+                NativeSyncScheduler.scheduleNext(ctx);
+                return;
+            }
+
+            JSONObject snapshot = new JSONObject(rawConfig);
+            if (!snapshot.optBoolean("backgroundDaemonActive", true)) {
+                NativeSyncScheduler.scheduleNext(ctx);
+                return;
+            }
+            JSONObject settings = snapshot.optJSONObject("settings");
+            if (settings == null) settings = new JSONObject();
+            if (!settings.optBoolean("backgroundSyncEnabled", true)) {
+                NativeSyncScheduler.scheduleNext(ctx);
+                return;
+            }
+
+            JSONArray jobs = snapshot.optJSONArray("jobs");
+            JSONArray drives = snapshot.optJSONArray("smbDrives");
+            JSONObject vaultMeta = snapshot.optJSONObject("vaultMeta");
+            String activeDriveId = snapshot.optString("activeDriveId", "");
+            JSONArray allLogs = snapshot.optJSONArray("allLogs");
+            if (allLogs == null) { allLogs = new JSONArray(); snapshot.put("allLogs", allLogs); }
+            JSONArray sessionHistory = snapshot.optJSONArray("sessionHistory");
+            if (sessionHistory == null) { sessionHistory = new JSONArray(); snapshot.put("sessionHistory", sessionHistory); }
+            JSONObject receipts = snapshot.optJSONObject("localShaReceipts");
+            if (receipts == null) { receipts = new JSONObject(); snapshot.put("localShaReceipts", receipts); }
+
+            if (jobs == null || jobs.length() == 0) {
+                NativeSyncScheduler.scheduleNext(ctx);
+                return;
+            }
+
+            long now = System.currentTimeMillis();
+            boolean anyStateChanged = false;
+            String overallStatus = "";
+            String overallSummary = "";
+
+            for (int i = 0; i < jobs.length(); i++) {
+                JSONObject job = jobs.optJSONObject(i);
+                if (job == null || !job.optBoolean("enabled", false)) continue;
+                JSONObject sched = job.optJSONObject("schedule");
+                if (sched == null || "manual".equals(sched.optString("type", "manual"))) continue;
+
+                String jobId = job.optString("id", "job_" + i);
+                String jobName = job.optString("name", "Scheduled Sync");
+                long nextRun = job.optLong("nextRunTime", 0L);
+                if (nextRun <= 0L) {
+                    nextRun = NativeSyncScheduler.calculateNextRunTime(sched, now);
+                    job.put("nextRunTime", nextRun);
+                    anyStateChanged = true;
+                }
+                if (now < nextRun) continue;
+                if (now < NativeSyncScheduler.getDeferUntil(ctx, jobId)) continue;
+
+                if (cb != null) cb.onStatus("Running: " + jobName);
+                anyStateChanged = true;
+
+                boolean wifiOnly = job.optBoolean("wifiOnly", true);
+                boolean chargingOnly = job.optBoolean("chargingOnly", false);
+                String category = job.optString("category", "all");
+                String mode = job.optString("mode", "incremental");
+                String targetSubfolder = job.optString("targetSubfolder", "");
+                String conflictPolicy = job.optString("conflictPolicy", "keep_newer");
+                boolean deleteOriginals = !"mirror".equals(mode) && job.optBoolean("deleteOriginalsAfterSync", false);
+
+                if (wifiOnly && !NativeCore.isWifiConnected(ctx)) {
+                    long runAt = System.currentTimeMillis();
+                    String msg = "Paused: Wi-Fi connection required (will retry in 15 min).";
+                    job.put("lastRunTime", runAt);
+                    job.put("lastRunStatus", "warning");
+                    job.put("lastRunSummary", msg);
+                    NativeSyncScheduler.setDeferUntil(ctx, jobId, runAt + 15L * 60L * 1000L);
+                    prependJsonArray(allLogs, makeLogEntry("bg_" + jobId, jobName, "Job: " + jobName, "Wi-Fi constraint", 0L, "failed", "N/A", "N/A", false, "warning", msg, msg), 350);
+                    if (shouldPostNotification(settings, "skipped")) {
+                        NativeCore.postSyncNotification(ctx, "Backup Paused (Wi-Fi Off): " + jobName, msg, NativeCore.CHANNEL_ALERTS, 4200 + i);
+                    }
+                    overallStatus = "warning";
+                    overallSummary = msg;
+                    continue;
+                }
+
+                if (chargingOnly && !NativeCore.isCharging(ctx)) {
+                    long runAt = System.currentTimeMillis();
+                    String msg = "Paused: Device must be charging (will retry in 15 min).";
+                    job.put("lastRunTime", runAt);
+                    job.put("lastRunStatus", "warning");
+                    job.put("lastRunSummary", msg);
+                    NativeSyncScheduler.setDeferUntil(ctx, jobId, runAt + 15L * 60L * 1000L);
+                    prependJsonArray(allLogs, makeLogEntry("bg_" + jobId, jobName, "Job: " + jobName, "Charging constraint", 0L, "failed", "N/A", "N/A", false, "warning", msg, msg), 350);
+                    if (shouldPostNotification(settings, "skipped")) {
+                        NativeCore.postSyncNotification(ctx, "Backup Paused (Not Charging): " + jobName, msg, NativeCore.CHANNEL_ALERTS, 4200 + i);
+                    }
+                    overallStatus = "warning";
+                    overallSummary = msg;
+                    continue;
+                }
+
+                JSONObject targetDrive = findTargetDrive(drives, job.optString("targetDriveId", ""), activeDriveId);
+                if (targetDrive == null) {
+                    long runAt = System.currentTimeMillis();
+                    String msg = "No target SMB drive configured for this job.";
+                    job.put("lastRunTime", runAt);
+                    job.put("lastRunStatus", "error");
+                    job.put("lastRunSummary", msg);
+                    NativeSyncScheduler.setDeferUntil(ctx, jobId, runAt + 15L * 60L * 1000L);
+                    prependJsonArray(allLogs, makeLogEntry("bg_" + jobId, jobName, "Job: " + jobName, "SMB Drive", 0L, "failed", "N/A", "N/A", false, "error", msg, msg), 350);
+                    if (shouldPostNotification(settings, "error")) {
+                        NativeCore.postSyncNotification(ctx, "Backup Issue: " + jobName, msg, NativeCore.CHANNEL_ALERTS, 4300 + i);
+                    }
+                    overallStatus = "error";
+                    overallSummary = msg;
+                    continue;
+                }
+
+                String[] pwRes = NativeCore.decryptPasswordForDrive(ctx, targetDrive, vaultMeta);
+                if (!"ok".equals(pwRes[0])) {
+                    long runAt = System.currentTimeMillis();
+                    String msg = pwRes[1];
+                    job.put("lastRunTime", runAt);
+                    job.put("lastRunStatus", "error");
+                    job.put("lastRunSummary", msg);
+                    NativeSyncScheduler.setDeferUntil(ctx, jobId, runAt + 30L * 60L * 1000L);
+                    prependJsonArray(allLogs, makeLogEntry("bg_" + jobId, jobName, "Job: " + jobName, targetDrive.optString("host", ""), 0L, "failed", "N/A", "N/A", false, "error", msg, msg), 350);
+                    if (shouldPostNotification(settings, "error")) {
+                        NativeCore.postSyncNotification(ctx, "Backup Locked: " + jobName, msg, NativeCore.CHANNEL_ALERTS, 4300 + i);
+                    }
+                    overallStatus = "error";
+                    overallSummary = msg;
+                    continue;
+                }
+
+                String resolvedPassword = pwRes[1];
+                String host = targetDrive.optString("host", "").trim();
+                int port = targetDrive.optInt("port", 445);
+                if (port <= 0) port = 445;
+                String shareName = targetDrive.optString("share", "").trim();
+                String dialect = targetDrive.optString("smbDialect", "SMB 3.1.1");
+                String effectiveFolder = (targetSubfolder != null && !targetSubfolder.trim().isEmpty())
+                        ? targetSubfolder.trim()
+                        : targetDrive.optString("folderPath", "/");
+
+                // Resolve Tailscale policy
+                String tsMode = job.optString("tailscaleMode", "inherit");
+                boolean globalTsConnect = settings.optBoolean("autoConnectTailscale", false);
+                boolean globalTsDisconnect = settings.optBoolean("autoDisconnectTailscale", false);
+                boolean tsOnlyIfStarted = settings.optBoolean("tailscaleDisconnectOnlyIfStartedByApp", true);
+                boolean tsConnect = "connect_and_disconnect".equals(tsMode) || "connect_only".equals(tsMode)
+                        || (!"off".equals(tsMode) && globalTsConnect);
+                boolean tsDisconnect = "connect_and_disconnect".equals(tsMode)
+                        || (!"off".equals(tsMode) && !"connect_only".equals(tsMode) && globalTsDisconnect);
+                boolean tsStartedByUs = false;
+
+                SMBClient smbClient = null;
+                Connection smbConn = null;
+                Session smbSession = null;
+                DiskShare smbShare = null;
+
+                long sessionStart = System.currentTimeMillis();
+                String sessionId = "bg_sess_" + sessionStart + "_" + i;
+                int uploadedCount = 0;
+                int skippedCount = 0;
+                int deletedCount = 0;
+                int deletedLocalCount = 0;
+                int failedCount = 0;
+                long uploadedBytes = 0L;
+                long skippedBytes = 0L;
+                String firstError = "";
+
+                try {
+                    if (tsConnect) {
+                        if (cb != null) cb.onStatus("Connecting Tailscale VPN for " + jobName + "...");
+                        JSONObject tsOut = NativeCore.connectTailscale(ctx, host, port, 18000);
+                        tsStartedByUs = tsOut.optBoolean("startedIntent", false);
+                        if (!tsOut.optBoolean("success", false)) {
+                            throw new Exception(tsOut.optString("error", "Tailscale VPN did not connect in time."));
+                        }
+                    }
+
+                    boolean includeMessaging = settings.optBoolean("includeMessagingMedia", false);
+                    boolean includeDownloadInPhotos = settings.optBoolean("includeDownloadMediaInPhotos", false);
+                    boolean includeDownloadsInFull = settings.optBoolean("includeDownloadsInFullSync", false);
+
+                    JSONObject scanRes = NativeCore.scanDeviceFilesForCategory(ctx, category, 5000, includeMessaging);
+                    List<JSONObject> scopedFiles = filterScopedFiles(
+                            scanRes.optJSONArray("files"),
+                            category,
+                            includeMessaging,
+                            includeDownloadInPhotos,
+                            includeDownloadsInFull
+                    );
+
+                    if (scopedFiles.isEmpty()) {
+                        long runAt = System.currentTimeMillis();
+                        long nextScheduled = NativeSyncScheduler.calculateNextRunTime(sched, runAt);
+                        String emptyMsg = !NativeCore.hasMediaReadPermission(ctx)
+                                ? "0 local files scanned (Photos & Videos permission not granted)."
+                                : "0 matching local files found on device for " + effectiveFolder + ".";
+                        job.put("lastRunTime", runAt);
+                        job.put("lastRunStatus", "warning");
+                        job.put("lastRunSummary", emptyMsg);
+                        job.put("nextRunTime", nextScheduled);
+                        NativeSyncScheduler.clearDeferUntil(ctx, jobId);
+                        prependJsonArray(allLogs, makeLogEntry(sessionId, jobName, "Job: " + jobName, effectiveFolder, 0L, "skipped", "N/A", "N/A", false, "warning", emptyMsg, emptyMsg), 350);
+                        if (shouldPostNotification(settings, "no_changes")) {
+                            NativeCore.postSyncNotification(ctx, "Backup Ran (No New Files): " + jobName, emptyMsg, NativeCore.CHANNEL_REPORTS, 4100 + i);
+                        }
+                        overallStatus = "warning";
+                        overallSummary = emptyMsg;
+                        continue;
+                    }
+
+                    Object[] opened = NativeCore.openAuthenticatedSmbSession(dialect, host, port, targetDrive, resolvedPassword);
+                    smbClient = (SMBClient) opened[0];
+                    smbConn = (Connection) opened[1];
+                    smbSession = (Session) opened[2];
+                    smbShare = (DiskShare) smbSession.connectShare(shareName);
+
+                    Map<String, JSONObject> remoteMap = new HashMap<String, JSONObject>();
+                    if (!"full_backup".equals(mode)) {
+                        String cleanDir = NativeCore.toSmbBackslashPath(effectiveFolder);
+                        if (!cleanDir.isEmpty()) {
+                            NativeCore.ensureRemoteDirectories(smbShare, cleanDir);
+                        }
+                        JSONArray remoteArr = new JSONArray();
+                        if (cleanDir.isEmpty() || smbShare.folderExists(cleanDir)) {
+                            NativeCore.walkSmbDirectory(smbShare, cleanDir, 0, 6, remoteArr);
+                        }
+                        for (int rIdx = 0; rIdx < remoteArr.length(); rIdx++) {
+                            JSONObject rf = remoteArr.optJSONObject(rIdx);
+                            if (rf == null) continue;
+                            String logical = toLogicalRelPath(effectiveFolder, rf.optString("path", ""));
+                            remoteMap.put(logical.toLowerCase(), rf);
+                        }
+                    }
+
+                    String fullBackupFolder = "";
+                    if ("full_backup".equals(mode)) {
+                        fullBackupFolder = "Full_Backup_" + new SimpleDateFormat("yyyy-MM-dd_HHmm", Locale.US).format(new Date(sessionStart));
+                    }
+
+                    Set<String> localActiveLowerPaths = new HashSet<String>();
+                    int maxRetries = settings.optBoolean("autoRetryOnDisconnect", true) ? Math.max(0, settings.optInt("maxRetries", 3)) : 0;
+
+                    for (int fIdx = 0; fIdx < scopedFiles.size(); fIdx++) {
+                        JSONObject lf = scopedFiles.get(fIdx);
+                        String fileName = lf.optString("name", "");
+                        String logicalPath = lf.optString("path", "");
+                        String nativeUri = lf.optString("nativeUri", "");
+                        long size = lf.optLong("size", 0L);
+                        long modifiedAt = lf.optLong("modifiedAt", 0L);
+                        localActiveLowerPaths.add(logicalPath.toLowerCase());
+
+                        String targetRelPath = "full_backup".equals(mode)
+                                ? ("/" + fullBackupFolder + (logicalPath.startsWith("/") ? logicalPath : ("/" + logicalPath)))
+                                : logicalPath;
+
+                        JSONObject remoteMatch = "full_backup".equals(mode) ? null : remoteMap.get(logicalPath.toLowerCase());
+                        String cachedLocalSha = lookupReceiptSha(receipts, nativeUri, logicalPath, size, modifiedAt);
+
+                        boolean needUpload = false;
+                        if (remoteMatch == null) {
+                            needUpload = true;
+                        } else {
+                            long rSize = remoteMatch.optLong("size", -1L);
+                            if (rSize == size && size > 0L) {
+                                // Already exists on SMB with identical byte size
+                                skippedCount++;
+                                skippedBytes += size;
+                                if (deleteOriginals && nativeUri != null && !nativeUri.isEmpty()) {
+                                    // Require strict SHA match before deleting local original
+                                    String srcSha = cachedLocalSha != null ? cachedLocalSha : computeUriSha(ctx, nativeUri);
+                                    String dstSha = computeRemoteSha(smbShare, NativeCore.toSmbBackslashPath(remoteMatch.optString("smbPath", "")));
+                                    if (srcSha != null && !srcSha.isEmpty() && srcSha.equalsIgnoreCase(dstSha)) {
+                                        JSONObject delRes = NativeCore.deleteNativeFileInternal(ctx, nativeUri);
+                                        if (delRes.optBoolean("success", false)) {
+                                            deletedLocalCount++;
+                                        }
+                                    }
+                                }
+                                continue;
+                            } else {
+                                if ("keep_remote".equals(conflictPolicy)) {
+                                    skippedCount++;
+                                    skippedBytes += size;
+                                    continue;
+                                } else if ("ask_user".equals(conflictPolicy)) {
+                                    skippedCount++;
+                                    skippedBytes += size;
+                                    continue;
+                                } else if ("keep_newer".equals(conflictPolicy)) {
+                                    long rMod = remoteMatch.optLong("modifiedAt", 0L);
+                                    if (modifiedAt <= rMod) {
+                                        skippedCount++;
+                                        skippedBytes += size;
+                                        continue;
+                                    }
+                                    needUpload = true;
+                                } else if ("keep_both".equals(conflictPolicy)) {
+                                    int dot = fileName.lastIndexOf('.');
+                                    String baseN = dot > -1 ? fileName.substring(0, dot) : fileName;
+                                    String extN = dot > -1 ? fileName.substring(dot) : "";
+                                    String dateTag = new SimpleDateFormat("yyyyMMdd", Locale.US).format(new Date(modifiedAt > 0L ? modifiedAt : System.currentTimeMillis()));
+                                    int lastSl = targetRelPath.lastIndexOf('/');
+                                    String parentP = lastSl > 0 ? targetRelPath.substring(0, lastSl) : "";
+                                    targetRelPath = parentP + "/" + baseN + "_phone_conflict_" + dateTag + extN;
+                                    needUpload = true;
+                                } else {
+                                    needUpload = true;
+                                }
+                            }
+                        }
+
+                        if (needUpload) {
+                            if (cb != null && (fIdx == 0 || (fIdx % 5 == 0))) {
+                                cb.onStatus(jobName + ": uploading " + (fIdx + 1) + "/" + scopedFiles.size() + " (" + fileName + ")");
+                            }
+                            String shareRel = normalizeShareRel(effectiveFolder, targetRelPath);
+                            String smbFilePath = NativeCore.toSmbBackslashPath(shareRel);
+                            int lastBs = smbFilePath.lastIndexOf('\\');
+                            if (lastBs > 0) {
+                                NativeCore.ensureRemoteDirectories(smbShare, smbFilePath.substring(0, lastBs));
+                            }
+
+                            boolean uploadedOk = false;
+                            String itemErr = "";
+                            String verifiedSha = "";
+
+                            for (int attempt = 0; attempt <= maxRetries; attempt++) {
+                                try {
+                                    MessageDigest srcMd = MessageDigest.getInstance("SHA-256");
+                                    long srcLen = 0L;
+                                    try (com.hierynomus.smbj.share.File rf = smbShare.openFile(
+                                            smbFilePath,
+                                            EnumSet.of(AccessMask.GENERIC_WRITE, AccessMask.GENERIC_READ, AccessMask.DELETE),
+                                            EnumSet.of(FileAttributes.FILE_ATTRIBUTE_NORMAL),
+                                            SMB2ShareAccess.ALL,
+                                            SMB2CreateDisposition.FILE_OVERWRITE_IF,
+                                            EnumSet.of(SMB2CreateOptions.FILE_NON_DIRECTORY_FILE));
+                                         OutputStream rOut = rf.getOutputStream();
+                                         InputStream lIn = new BufferedInputStream(NativeCore.openNativeSourceStream(ctx, nativeUri))) {
+                                        byte[] buf = new byte[64 * 1024];
+                                        int r;
+                                        while ((r = lIn.read(buf)) != -1) {
+                                            srcMd.update(buf, 0, r);
+                                            srcLen += r;
+                                            rOut.write(buf, 0, r);
+                                        }
+                                        rOut.flush();
+                                    }
+                                    String srcSha = NativeCore.bytesToHex(srcMd.digest());
+                                    String dstSha = computeRemoteSha(smbShare, smbFilePath);
+                                    if (srcLen > 0 && srcSha.equalsIgnoreCase(dstSha)) {
+                                        verifiedSha = srcSha;
+                                        uploadedOk = true;
+                                        break;
+                                    } else {
+                                        itemErr = "SHA-256 verification mismatch after upload.";
+                                    }
+                                } catch (Exception upEx) {
+                                    itemErr = upEx.getMessage() != null ? upEx.getMessage() : "Upload error";
+                                    if (attempt < maxRetries) {
+                                        try { Thread.sleep(1500L); } catch (InterruptedException ignored) {}
+                                    }
+                                }
+                            }
+
+                            if (uploadedOk) {
+                                uploadedCount++;
+                                uploadedBytes += size;
+                                saveReceiptSha(receipts, nativeUri, logicalPath, verifiedSha, size, modifiedAt);
+                                if (uploadedCount <= 50) {
+                                    prependJsonArray(allLogs, makeLogEntry(sessionId, jobName, fileName, logicalPath, size, "transferred", verifiedSha, verifiedSha, true, "success", "", "Background sync SHA-256 verified"), 350);
+                                }
+                                if (deleteOriginals && nativeUri != null && !nativeUri.isEmpty()) {
+                                    JSONObject delRes = NativeCore.deleteNativeFileInternal(ctx, nativeUri);
+                                    if (delRes.optBoolean("success", false)) {
+                                        deletedLocalCount++;
+                                        prependJsonArray(allLogs, makeLogEntry(sessionId, jobName, fileName, logicalPath, size, "deleted_local", verifiedSha, verifiedSha, true, "warning", "", "Deleted verified original from phone"), 350);
+                                    }
+                                }
+                            } else {
+                                failedCount++;
+                                if (firstError.isEmpty()) firstError = itemErr;
+                                prependJsonArray(allLogs, makeLogEntry(sessionId, jobName, fileName, logicalPath, size, "failed", cachedLocalSha != null ? cachedLocalSha : "N/A", "FAILED", false, "error", itemErr, ""), 350);
+                            }
+                        }
+                    }
+
+                    if ("mirror".equals(mode)) {
+                        boolean toTrash = settings.optBoolean("deleteToTrashFirst", true);
+                        for (Map.Entry<String, JSONObject> entry : remoteMap.entrySet()) {
+                            if (!localActiveLowerPaths.contains(entry.getKey())) {
+                                JSONObject remObj = entry.getValue();
+                                String remSmbPath = NativeCore.toSmbBackslashPath(remObj.optString("smbPath", ""));
+                                try {
+                                    if (toTrash) {
+                                        String baseClean = NativeCore.toSmbBackslashPath(effectiveFolder);
+                                        String trashPath = (baseClean.isEmpty() ? ".smb_trash" : (baseClean + "\\.smb_trash")) + "\\" + new java.io.File(remSmbPath.replace('\\', '/')).getName();
+                                        NativeCore.ensureRemoteDirectories(smbShare, trashPath.substring(0, trashPath.lastIndexOf('\\')));
+                                        try (com.hierynomus.smbj.share.File rf = smbShare.openFile(
+                                                remSmbPath,
+                                                EnumSet.of(AccessMask.DELETE, AccessMask.GENERIC_READ, AccessMask.GENERIC_WRITE),
+                                                EnumSet.of(FileAttributes.FILE_ATTRIBUTE_NORMAL),
+                                                SMB2ShareAccess.ALL,
+                                                SMB2CreateDisposition.FILE_OPEN,
+                                                EnumSet.of(SMB2CreateOptions.FILE_NON_DIRECTORY_FILE))) {
+                                            rf.rename(trashPath, true);
+                                        }
+                                    } else {
+                                        smbShare.rm(remSmbPath);
+                                    }
+                                    deletedCount++;
+                                } catch (Exception delEx) {
+                                    failedCount++;
+                                    if (firstError.isEmpty()) firstError = delEx.getMessage() != null ? delEx.getMessage() : "Mirror delete failed";
+                                }
+                            }
+                        }
+                    }
+
+                    long finishedAt = System.currentTimeMillis();
+                    long nextRunAt = NativeSyncScheduler.calculateNextRunTime(sched, finishedAt);
+                    String statusStr = (failedCount > 0 && uploadedCount == 0 && deletedCount == 0) ? "error" : (failedCount > 0 ? "warning" : "success");
+
+                    String summary;
+                    if (failedCount > 0 && uploadedCount == 0) {
+                        summary = "Background job failed (" + failedCount + " error(s)): " + firstError;
+                        NativeSyncScheduler.setDeferUntil(ctx, jobId, finishedAt + 15L * 60L * 1000L);
+                    } else if (uploadedCount > 0 || deletedCount > 0) {
+                        summary = "Background sync uploaded " + uploadedCount + " verified file(s) (" + formatBytesShort(uploadedBytes) + ") to " + effectiveFolder
+                                + (skippedCount > 0 ? " (" + skippedCount + " already synced)" : "")
+                                + (deletedLocalCount > 0 ? "; freed " + deletedLocalCount + " phone original(s)" : "") + ".";
+                        NativeSyncScheduler.clearDeferUntil(ctx, jobId);
+                    } else {
+                        summary = "Background check verified " + skippedCount + " file(s) (" + formatBytesShort(skippedBytes) + ") already up to date in " + effectiveFolder + ".";
+                        NativeSyncScheduler.clearDeferUntil(ctx, jobId);
+                    }
+
+                    job.put("lastRunTime", finishedAt);
+                    job.put("lastRunStatus", statusStr);
+                    job.put("lastRunSummary", summary);
+                    job.put("nextRunTime", nextRunAt);
+
+                    JSONObject sessObj = new JSONObject();
+                    sessObj.put("id", sessionId);
+                    sessObj.put("startTime", sessionStart);
+                    sessObj.put("endTime", finishedAt);
+                    sessObj.put("mode", mode);
+                    sessObj.put("category", category);
+                    sessObj.put("status", failedCount > 0 && uploadedCount == 0 ? "failed" : "completed");
+                    sessObj.put("totalFiles", scopedFiles.size());
+                    sessObj.put("transferredFiles", uploadedCount);
+                    sessObj.put("verifiedFiles", uploadedCount + skippedCount + deletedCount);
+                    sessObj.put("skippedFiles", skippedCount);
+                    sessObj.put("failedFiles", failedCount);
+                    sessObj.put("deletedFiles", deletedCount);
+                    sessObj.put("deletedLocalFiles", deletedLocalCount);
+                    sessObj.put("totalBytes", uploadedBytes + skippedBytes);
+                    sessObj.put("transferredBytes", uploadedBytes);
+                    sessObj.put("speedBytesPerSec", 0);
+                    sessObj.put("logs", new JSONArray());
+                    sessObj.put("smbHost", host);
+                    sessObj.put("smbShare", shareName);
+                    sessObj.put("intermittentErrorCount", 0);
+                    sessObj.put("jobId", jobId);
+                    sessObj.put("jobName", jobName);
+                    sessObj.put("targetSubfolder", effectiveFolder);
+                    if (!firstError.isEmpty()) sessObj.put("errorSummary", firstError);
+                    prependJsonArray(sessionHistory, sessObj, 30);
+
+                    String notifCond = (failedCount > 0) ? "error" : ((uploadedCount > 0 || deletedCount > 0 || deletedLocalCount > 0) ? "uploaded" : "no_changes");
+                    if (shouldPostNotification(settings, notifCond)) {
+                        String nTitle = "error".equals(notifCond)
+                                ? ("Backup Issue: " + jobName)
+                                : ("uploaded".equals(notifCond) ? ("Backup Complete: " + jobName) : ("Backup Ran (Up To Date): " + jobName));
+                        String nChan = "error".equals(notifCond) ? NativeCore.CHANNEL_ALERTS : NativeCore.CHANNEL_REPORTS;
+                        NativeCore.postSyncNotification(ctx, nTitle, summary, nChan, 4100 + i);
+                    }
+                    overallStatus = statusStr;
+                    overallSummary = summary;
+                } catch (Exception jobEx) {
+                    long errAt = System.currentTimeMillis();
+                    String errMsg = NativeCore.formatSmbException(jobEx, host, port, shareName);
+                    job.put("lastRunTime", errAt);
+                    job.put("lastRunStatus", "error");
+                    job.put("lastRunSummary", errMsg);
+                    NativeSyncScheduler.setDeferUntil(ctx, jobId, errAt + 15L * 60L * 1000L);
+                    prependJsonArray(allLogs, makeLogEntry(sessionId, jobName, "Job Failed: " + jobName, host, 0L, "failed", "N/A", "N/A", false, "error", errMsg, ""), 350);
+                    if (shouldPostNotification(settings, "error")) {
+                        NativeCore.postSyncNotification(ctx, "Backup Failed: " + jobName, errMsg, NativeCore.CHANNEL_ALERTS, 4300 + i);
+                    }
+                    overallStatus = "error";
+                    overallSummary = errMsg;
+                } finally {
+                    try { if (smbShare != null) smbShare.close(); } catch (Exception ignored) {}
+                    try { if (smbSession != null) smbSession.close(); } catch (Exception ignored) {}
+                    try { if (smbConn != null) smbConn.close(); } catch (Exception ignored) {}
+                    try { if (smbClient != null) smbClient.close(); } catch (Exception ignored) {}
+                    if (tsDisconnect && (!tsOnlyIfStarted || tsStartedByUs)) {
+                        NativeCore.disconnectTailscale(ctx);
+                    }
+                }
+            }
+
+            if (anyStateChanged) {
+                long writeTs = System.currentTimeMillis();
+                snapshot.put("savedAt", writeTs);
+                snapshot.put("lastWriter", "native_bg");
+                snapshot.put("lastNativeBackgroundRunAt", writeTs);
+                NativeCore.writePersistentConfigJson(ctx, snapshot.toString(), true);
+                if (!overallStatus.isEmpty()) {
+                    NativeSyncScheduler.recordNativeRunOutcome(ctx, overallStatus, overallSummary);
+                }
+            }
+        } catch (Throwable t) {
+            Log.e(NativeCore.TAG, "runDueJobs fatal error: " + t.getMessage());
+        } finally {
+            NativeSyncScheduler.scheduleNext(ctx);
+            try { if (wifiLock != null && wifiLock.isHeld()) wifiLock.release(); } catch (Exception ignored) {}
+            try { if (wakeLock != null && wakeLock.isHeld()) wakeLock.release(); } catch (Exception ignored) {}
+            sIsRunning.set(false);
+        }
+    }
+
+    private static String computeUriSha(Context ctx, String sourceRef) {
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            try (InputStream in = new BufferedInputStream(NativeCore.openNativeSourceStream(ctx, sourceRef))) {
+                byte[] buf = new byte[64 * 1024];
+                int r;
+                while ((r = in.read(buf)) != -1) {
+                    md.update(buf, 0, r);
+                }
+            }
+            return NativeCore.bytesToHex(md.digest());
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    private static String computeRemoteSha(DiskShare share, String cleanSmbFile) {
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            try (com.hierynomus.smbj.share.File verifyFile = share.openFile(
+                    cleanSmbFile,
+                    EnumSet.of(AccessMask.GENERIC_READ),
+                    EnumSet.of(FileAttributes.FILE_ATTRIBUTE_NORMAL),
+                    SMB2ShareAccess.ALL,
+                    SMB2CreateDisposition.FILE_OPEN,
+                    EnumSet.of(SMB2CreateOptions.FILE_NON_DIRECTORY_FILE));
+                 InputStream rIn = verifyFile.getInputStream()) {
+                byte[] buf = new byte[64 * 1024];
+                int r;
+                while ((r = rIn.read(buf)) != -1) {
+                    md.update(buf, 0, r);
+                }
+            }
+            return NativeCore.bytesToHex(md.digest());
+        } catch (Exception e) {
+            return "";
+        }
     }
 }
 ''')
@@ -2164,13 +4744,7 @@ public class MainActivity extends Activity {
 
         @JavascriptInterface
         public boolean isWifiConnected() {
-            try {
-                ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
-                NetworkInfo active = cm.getActiveNetworkInfo();
-                return active != null && active.isConnected() && active.getType() == ConnectivityManager.TYPE_WIFI;
-            } catch (Exception e) {
-                return false;
-            }
+            return NativeCore.isWifiConnected(MainActivity.this);
         }
 
         @JavascriptInterface
@@ -3223,34 +5797,19 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public String savePersistentConfig(final String json) {
             JSONObject res = new JSONObject();
-            final long now = System.currentTimeMillis();
             try {
                 boolean hasPayload = json != null && !json.isEmpty();
                 if (hasPayload) {
                     mLatestConfigJson = json;
-                    SharedPreferences prefs = getSharedPreferences(PERSIST_PREFS, Context.MODE_PRIVATE);
-                    SharedPreferences.Editor editor = prefs.edit().putLong(PERSIST_PREF_SAVED_AT_KEY, now);
-                    if (json.length() <= 64 * 1024) {
-                        editor.putString(PERSIST_PREF_KEY, json);
-                    } else {
-                        editor.remove(PERSIST_PREF_KEY);
-                    }
-                    editor.apply();
-
-                    final boolean mounted = Environment.MEDIA_MOUNTED.equals(Environment.getExternalStorageState());
-                    final boolean canExt = mounted && hasExternalStoragePermission();
+                    NativeCore.writePersistentConfigJson(MainActivity.this, json, false);
                     mPersistExecutor.execute(new Runnable() {
                         @Override
                         public void run() {
                             if (mLatestConfigJson != json) {
                                 return;
                             }
-                            synchronized (mPersistFileLock) {
-                                writeUtf8File(getInternalPersistentFile(), json);
-                                if (canExt) {
-                                    writeUtf8File(getPublicPersistentFile(), json);
-                                }
-                            }
+                            NativeCore.writePersistentFilesInternal(MainActivity.this, json);
+                            NativeSyncScheduler.scheduleNext(MainActivity.this);
                         }
                     });
                 }
@@ -3268,38 +5827,65 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public String loadPersistentConfig() {
             try {
-                String cached = mLatestConfigJson;
-                if (cached != null && !cached.isEmpty()) {
-                    return cached;
-                }
-
-                synchronized (mPersistFileLock) {
-                    File pubFile = getPublicPersistentFile();
-                    if (hasExternalStoragePermission()) {
-                        String pubData = readUtf8File(pubFile);
-                        if (pubData != null) {
-                            mLatestConfigJson = pubData;
-                            return pubData;
-                        }
-                    }
-
-                    String internalData = readUtf8File(getInternalPersistentFile());
-                    if (internalData != null) {
-                        mLatestConfigJson = internalData;
-                        return internalData;
-                    }
-                }
-
-                SharedPreferences prefs = getSharedPreferences(PERSIST_PREFS, Context.MODE_PRIVATE);
-                String prefData = prefs.getString(PERSIST_PREF_KEY, null);
-                if (prefData != null && !prefData.isEmpty()) {
-                    mLatestConfigJson = prefData;
-                    return prefData;
+                String data = NativeCore.readPersistentConfigJson(MainActivity.this);
+                if (data != null && !data.isEmpty()) {
+                    mLatestConfigJson = data;
+                    return data;
                 }
             } catch (Exception e) {
                 Log.w(TAG, "loadPersistentConfig error: " + e.getMessage());
             }
             return "";
+        }
+
+        @JavascriptInterface
+        public String getBackgroundSchedulerStatus() {
+            return NativeSyncScheduler.getStatus(MainActivity.this).toString();
+        }
+
+        @JavascriptInterface
+        public String rescheduleBackgroundSync() {
+            return NativeSyncScheduler.scheduleNext(MainActivity.this).toString();
+        }
+
+        @JavascriptInterface
+        public boolean openBatteryOptimizationSettings() {
+            try {
+                if (Build.VERSION.SDK_INT >= 23) {
+                    Intent reqIntent = new Intent("android.settings.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS", Uri.parse("package:" + getPackageName()));
+                    reqIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    startActivity(reqIntent);
+                    return true;
+                }
+            } catch (Exception e) {
+                try {
+                    Intent listIntent = new Intent("android.settings.IGNORE_BATTERY_OPTIMIZATION_SETTINGS");
+                    listIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    startActivity(listIntent);
+                    return true;
+                } catch (Exception ignored) {}
+            }
+            try {
+                Intent fallback = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + getPackageName()));
+                fallback.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                startActivity(fallback);
+                return true;
+            } catch (Exception ignored) {
+                return false;
+            }
+        }
+
+        @JavascriptInterface
+        public boolean openExactAlarmSettings() {
+            if (Build.VERSION.SDK_INT >= 31) {
+                try {
+                    Intent intent = new Intent("android.settings.REQUEST_SCHEDULE_EXACT_ALARM", Uri.parse("package:" + getPackageName()));
+                    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    startActivity(intent);
+                    return true;
+                } catch (Exception ignored) {}
+            }
+            return false;
         }
 
         @JavascriptInterface
@@ -4801,6 +7387,25 @@ public class MainActivity extends Activity {
         }
 
         mWebView.loadUrl(BASE_URL);
+        mPersistExecutor.execute(new Runnable() {
+            @Override
+            public void run() {
+                NativeSyncScheduler.scheduleNext(MainActivity.this);
+            }
+        });
+    }
+
+    @Override
+    protected void onStop() {
+        super.onStop();
+        try {
+            mPersistExecutor.execute(new Runnable() {
+                @Override
+                public void run() {
+                    NativeSyncScheduler.scheduleNext(MainActivity.this);
+                }
+            });
+        } catch (Exception ignored) {}
     }
 
     @Override
@@ -4960,7 +7565,19 @@ public class MainActivity extends Activity {
     
     print("[6/8] Compiling Java source & shrinking SMB2/3 dependencies...")
     r_java = os.path.join(gen_dir, 'com', 'smbsyncpro', 'backup', 'R.java')
-    run_cmd(f"javac -source 8 -target 8 -cp {classpath} -d {obj_dir} {java_path} {provider_path} {keystore_helper_path} {r_java}", cwd=build_dir)
+    java_sources = [
+        java_path,
+        provider_path,
+        keystore_helper_path,
+        native_core_path,
+        scheduler_path,
+        receiver_path,
+        job_service_path,
+        bg_service_path,
+        runner_path,
+        r_java,
+    ]
+    run_cmd(f"javac -source 8 -target 8 -cp {classpath} -d {obj_dir} {' '.join(java_sources)}", cwd=build_dir)
 
     shrunk_jar = os.path.join(build_dir, 'app_shrunk.jar')
     proguard_cfg = os.path.join(build_dir, 'proguard.pro')

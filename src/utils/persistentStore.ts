@@ -9,7 +9,7 @@ import {
   SyncSession,
   SyncSettings,
 } from '../types/sync';
-import { sanitizeVaultMetaForBackup, stripPlaintextPasswordsForStorage } from './credentialVault';
+import { sanitizeVaultMetaForLocalDevice, stripPlaintextPasswordsForStorage } from './credentialVault';
 import { UpdateConfig } from './appUpdater';
 import {
   LocalShaReceiptMap,
@@ -23,6 +23,8 @@ export const DEFAULT_ANDROID_PUBLIC_CONFIG_PATH = '/Documents/SMBSyncPro/smbsync
 export interface PersistentAppSnapshot {
   schemaVersion: 1;
   savedAt: number;
+  lastWriter?: 'ui' | 'native_bg';
+  lastNativeBackgroundRunAt?: number;
   smbDrives: SMBDriveConfig[];
   activeDriveId: string;
   vaultMeta: CredentialVaultMetadata | null;
@@ -56,12 +58,13 @@ export interface PersistentSnapshotInput {
 
 export function buildPersistentSnapshot(input: PersistentSnapshotInput): PersistentAppSnapshot {
   const safeDrives = stripPlaintextPasswordsForStorage(input.smbDrives, Boolean(input.vaultMeta));
-  const safeVault = input.vaultMeta ? sanitizeVaultMetaForBackup(input.vaultMeta) || null : null;
+  const safeVault = input.vaultMeta ? sanitizeVaultMetaForLocalDevice(input.vaultMeta) || null : null;
   const compactSessions = input.sessionHistory.slice(0, 30).map(s => ({ ...s, logs: [] }));
 
   return {
     schemaVersion: 1,
     savedAt: Date.now(),
+    lastWriter: 'ui',
     smbDrives: safeDrives,
     activeDriveId: input.activeDriveId,
     vaultMeta: safeVault,
@@ -98,6 +101,12 @@ export function parsePersistentSnapshot(raw: string | null | undefined): Persist
     return {
       schemaVersion: 1,
       savedAt: typeof parsed.savedAt === 'number' ? parsed.savedAt : Date.now(),
+      ...(parsed.lastWriter === 'ui' || parsed.lastWriter === 'native_bg'
+        ? { lastWriter: parsed.lastWriter }
+        : {}),
+      ...(typeof parsed.lastNativeBackgroundRunAt === 'number'
+        ? { lastNativeBackgroundRunAt: parsed.lastNativeBackgroundRunAt }
+        : {}),
       smbDrives: parsed.smbDrives,
       activeDriveId: typeof parsed.activeDriveId === 'string' ? parsed.activeDriveId : '',
       vaultMeta: parsed.vaultMeta ?? null,
@@ -139,6 +148,109 @@ export function shouldHydrateFromPersistentSnapshot(
     snapshot.allLogs.length > 0 ||
     (snapshot.remoteFiles?.length ?? 0) > 0
   );
+}
+
+export interface ReconciledBackgroundSnapshotResult {
+  hasNewBackgroundData: boolean;
+  bgMarkerTs: number;
+  mergedJobs: SyncJob[];
+  mergedLogs: SyncLogEntry[];
+  mergedSessions: SyncSession[];
+  mergedShaReceipts: LocalShaReceiptMap;
+}
+
+export function reconcileBackgroundRunSnapshot(
+  current: {
+    jobs: SyncJob[];
+    allLogs: SyncLogEntry[];
+    sessionHistory: SyncSession[];
+    localShaReceipts: LocalShaReceiptMap;
+  },
+  nativeSnapshot: PersistentAppSnapshot | null,
+  lastAppliedBgTs: number
+): ReconciledBackgroundSnapshotResult {
+  if (!nativeSnapshot) {
+    return {
+      hasNewBackgroundData: false,
+      bgMarkerTs: lastAppliedBgTs,
+      mergedJobs: current.jobs,
+      mergedLogs: current.allLogs,
+      mergedSessions: current.sessionHistory,
+      mergedShaReceipts: current.localShaReceipts,
+    };
+  }
+
+  const candidateBgTs =
+    nativeSnapshot.lastNativeBackgroundRunAt ||
+    (nativeSnapshot.lastWriter === 'native_bg' ? nativeSnapshot.savedAt : 0);
+
+  const hasNewerJobRun = nativeSnapshot.jobs.some(bgJob => {
+    const curJob = current.jobs.find(j => j.id === bgJob.id);
+    return Boolean(bgJob.lastRunTime && (!curJob || (bgJob.lastRunTime || 0) > (curJob.lastRunTime || 0)));
+  });
+
+  if (!hasNewerJobRun && (!candidateBgTs || candidateBgTs <= lastAppliedBgTs)) {
+    return {
+      hasNewBackgroundData: false,
+      bgMarkerTs: lastAppliedBgTs,
+      mergedJobs: current.jobs,
+      mergedLogs: current.allLogs,
+      mergedSessions: current.sessionHistory,
+      mergedShaReceipts: current.localShaReceipts,
+    };
+  }
+
+  const nativeJobMap = new Map<string, SyncJob>();
+  for (const bgJob of nativeSnapshot.jobs) {
+    nativeJobMap.set(bgJob.id, bgJob);
+  }
+
+  const mergedJobs = current.jobs.map(curJob => {
+    const bgJob = nativeJobMap.get(curJob.id);
+    if (!bgJob) return curJob;
+    if ((bgJob.lastRunTime || 0) > (curJob.lastRunTime || 0)) {
+      return {
+        ...curJob,
+        lastRunTime: bgJob.lastRunTime,
+        lastRunStatus: bgJob.lastRunStatus,
+        lastRunSummary: bgJob.lastRunSummary,
+        nextRunTime: bgJob.nextRunTime ?? curJob.nextRunTime,
+      };
+    }
+    return curJob;
+  });
+
+  const logsById = new Map<string, SyncLogEntry>();
+  for (const entry of current.allLogs) logsById.set(entry.id, entry);
+  for (const entry of nativeSnapshot.allLogs || []) {
+    if (!logsById.has(entry.id)) logsById.set(entry.id, entry);
+  }
+  const mergedLogs = Array.from(logsById.values())
+    .sort((a, b) => b.timestamp - a.timestamp)
+    .slice(0, 3000);
+
+  const sessionsById = new Map<string, SyncSession>();
+  for (const s of current.sessionHistory) sessionsById.set(s.id, s);
+  for (const s of nativeSnapshot.sessionHistory || []) {
+    if (!sessionsById.has(s.id)) sessionsById.set(s.id, s);
+  }
+  const mergedSessions = Array.from(sessionsById.values())
+    .sort((a, b) => b.startTime - a.startTime)
+    .slice(0, 100);
+
+  const mergedShaReceipts: LocalShaReceiptMap = {
+    ...(nativeSnapshot.localShaReceipts || {}),
+    ...current.localShaReceipts,
+  };
+
+  return {
+    hasNewBackgroundData: true,
+    bgMarkerTs: Math.max(lastAppliedBgTs, candidateBgTs || nativeSnapshot.savedAt || Date.now()),
+    mergedJobs,
+    mergedLogs,
+    mergedSessions,
+    mergedShaReceipts,
+  };
 }
 
 function getAndroidBridge(): any {

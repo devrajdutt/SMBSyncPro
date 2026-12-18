@@ -83,6 +83,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     phoneBackupPermissionStatus,
     requestPhoneBackupPermissionsNow,
     openWriteSystemSettingsNow,
+    backgroundSchedulerStatus,
+    rescheduleBackgroundSyncNow,
+    openBatteryOptimizationSettingsNow,
+    openExactAlarmSettingsNow,
   } = useSync();
 
   const phoneBackupOpts = settings.phoneBackupOptions || DEFAULT_PHONE_BACKUP_OPTIONS;
@@ -707,7 +711,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             <div>
               <span className="font-semibold text-white block">Run in Background</span>
               <span className="text-slate-400 text-[11px]">
-                Keeps syncing photos and files in background according to schedule without keeping app in foreground.
+                Keeps syncing photos and files via Android&apos;s native AlarmManager &amp; Foreground Service even when the app is closed or swiped away.
               </span>
             </div>
             <input
@@ -720,6 +724,102 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               className="w-4 h-4 rounded text-blue-600"
             />
           </div>
+
+          {backgroundSchedulerStatus.isNative && (
+            <div className="p-3.5 rounded-xl bg-slate-900/75 border border-slate-700/70 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-semibold text-white flex items-center space-x-1.5">
+                  <Clock className="w-3.5 h-3.5 text-emerald-400" />
+                  <span>Native Android Scheduler Status</span>
+                </span>
+                <span
+                  className={`text-[11px] font-semibold px-2 py-0.5 rounded-lg border ${
+                    backgroundSchedulerStatus.ignoringBatteryOptimizations
+                      ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                      : 'bg-amber-500/15 text-amber-300 border-amber-500/30'
+                  }`}
+                >
+                  {backgroundSchedulerStatus.ignoringBatteryOptimizations
+                    ? 'Battery: Unrestricted'
+                    : 'Battery: Restricted (May Sleep)'}
+                </span>
+              </div>
+
+              <div className="text-[11px] text-slate-300 flex flex-wrap gap-x-4 gap-y-1">
+                <span>
+                  Next Wakeup:{' '}
+                  <strong className="text-cyan-300">
+                    {backgroundSchedulerStatus.alarmScheduled && backgroundSchedulerStatus.nextAlarmAt > 0
+                      ? `${new Date(backgroundSchedulerStatus.nextAlarmAt).toLocaleString([], {
+                          month: 'short',
+                          day: 'numeric',
+                          hour: '2-digit',
+                          minute: '2-digit',
+                        })}${backgroundSchedulerStatus.nextJobName ? ` (${backgroundSchedulerStatus.nextJobName})` : ''}`
+                      : 'None armed'}
+                  </strong>
+                </span>
+                <span>
+                  Exact Alarms:{' '}
+                  <strong className={backgroundSchedulerStatus.canScheduleExactAlarms ? 'text-emerald-400' : 'text-amber-300'}>
+                    {backgroundSchedulerStatus.canScheduleExactAlarms ? 'Allowed' : 'Permission Needed'}
+                  </strong>
+                </span>
+                <span>
+                  JobScheduler Fallback:{' '}
+                  <strong className={backgroundSchedulerStatus.jobSchedulerActive ? 'text-emerald-400' : 'text-slate-400'}>
+                    {backgroundSchedulerStatus.jobSchedulerActive ? 'Active' : 'Idle'}
+                  </strong>
+                </span>
+              </div>
+
+              {backgroundSchedulerStatus.lastNativeRunSummary && (
+                <p className="text-[11px] text-slate-400">
+                  Last headless run ({backgroundSchedulerStatus.lastNativeRunStatus || 'info'} at{' '}
+                  {backgroundSchedulerStatus.lastNativeRunAt > 0
+                    ? new Date(backgroundSchedulerStatus.lastNativeRunAt).toLocaleString([], {
+                        month: 'short',
+                        day: 'numeric',
+                        hour: '2-digit',
+                        minute: '2-digit',
+                      })
+                    : 'unknown'}
+                  ): {backgroundSchedulerStatus.lastNativeRunSummary}
+                </p>
+              )}
+
+              <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                {!backgroundSchedulerStatus.ignoringBatteryOptimizations && (
+                  <button
+                    type="button"
+                    onClick={() => openBatteryOptimizationSettingsNow()}
+                    className="min-h-[38px] inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold transition"
+                  >
+                    <BatteryCharging className="w-3.5 h-3.5" />
+                    <span>Allow Unrestricted Battery</span>
+                  </button>
+                )}
+                {!backgroundSchedulerStatus.canScheduleExactAlarms && (
+                  <button
+                    type="button"
+                    onClick={() => openExactAlarmSettingsNow()}
+                    className="min-h-[38px] inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-amber-200 border border-amber-500/40 font-semibold transition"
+                  >
+                    <Clock className="w-3.5 h-3.5" />
+                    <span>Allow Exact Alarms</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => rescheduleBackgroundSyncNow()}
+                  className="min-h-[38px] inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 font-semibold transition"
+                >
+                  <RefreshCw className="w-3.5 h-3.5 text-emerald-400" />
+                  <span>Re-Arm Schedule</span>
+                </button>
+              </div>
+            </div>
+          )}
 
           {/* Sync Frequency */}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">

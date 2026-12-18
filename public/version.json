@@ -1,12 +1,12 @@
 {
   "appName": "SMB SyncPro",
-  "version": "2.5.18",
-  "versionCode": 223,
+  "version": "2.5.19",
+  "versionCode": 224,
   "apkFileName": "SMB_SyncPro_v2.4.apk",
   "apkUrl": "/SMB_SyncPro_v2.4.apk",
-  "apkSize": 8231556,
-  "sha256": "bf72a77476f794e864259e0dc8a5d8b472347ac713448b663b1a12489500f764",
+  "apkSize": 8256132,
+  "sha256": "3d616e20c1a7d2e0ce34be41c767442203cc1e591678fd8488e4a7a081b883ea",
   "signingCertSha256": "46ba5868a5236ab842af030b43494ba9852f094fc4541dc8530fde90870ba903",
-  "builtAt": "2026-12-14T23:19:39Z",
-  "releaseNotes": "Added Material Design 3 layout preview (Dark/Light/Dynamic You) with instant Classic rollback."
+  "builtAt": "2026-12-18T07:01:06Z",
+  "releaseNotes": "Signed SMB SyncPro Android APK with persistent signing key, auto-incrementing versionCode, and direct updater."
 }
